@@ -16,6 +16,7 @@ fn escape_typst(text: &str) -> String {
 
 impl KogLesson {
     /// Génère le corps Typst d'une leçon avec la couleur d'accent du profil.
+    /// Génère le corps Typst d'une leçon avec la couleur d'accent du profil.
     pub fn to_typst_section(&self, chapter_num: Option<usize>, profile: &PrintProfile) -> String {
         let mut out = String::new();
 
@@ -51,9 +52,16 @@ impl KogLesson {
         }
 
         if !self.example.is_empty() {
+            let trimmed_hex = profile.accent_hex.trim();
+            let accent = if trimmed_hex.starts_with('#') {
+                trimmed_hex.to_string()
+            } else {
+                format!("#{trimmed_hex}")
+            };
+
             out.push_str(&format!(
                 "#block(width: 100%, inset: 12pt, radius: 4pt, fill: rgb(\"#F6F7F9\"), stroke: (left: 2.5pt + rgb(\"{}\")))[\n",
-                escape_typst(&profile.accent_hex)
+                accent
             ));
             out.push_str("  *Exemple concret* \\\n  ");
             out.push_str(&escape_typst(&self.example));
@@ -206,7 +214,7 @@ fn typst_preamble(title: &str, family: &str, profile: &PrintProfile) -> String {
     align(center)[— #counter(page).display() —]
   }}
 )
-#set text(font: ("{}", "Libertinus Serif", "Liberation Serif"), size: {}pt{})
+#set text(font: ("{}", "Libertinus Serif"), size: {}pt{})
 #set par(justify: {}, leading: {}em)
 #show heading.where(level: 1): set text(size: {}pt, weight: "bold")
 #show heading.where(level: 2): set text(size: {}pt, weight: "semibold", fill: rgb("#1E293B"))
