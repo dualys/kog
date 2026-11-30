@@ -1,9 +1,11 @@
 [package]
 name = "kog"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Kōgnitara local cognitive dashboard and knowledge format" 
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/dualys/kog"
 
 [dependencies]
+clap = "4.6.10"
+kj = "0.1.1"
