@@ -6,7 +6,7 @@ pub const KOG4_MAGIC: [u8; 4] = *b"KOG4";
 pub const KOG4_VERSION: u16 = 1;
 pub const SECTOR_4K: usize = 4096;
 pub const MAX_DEPTH_LEVELS: u8 = 9;
-
+use crate::model::{KogBook, KogLesson};
 /// Polarité Tao d'un nœud ou d'une vue (2 bits)
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -608,7 +608,6 @@ pub fn lookup_node_index(buf: &[u8], key_hash64: u64) -> Option<u32> {
     }
     None
 }
-use crate::model::{KogBook, KogLesson};
 
 /// Hachage déterministe 64 bits FNV-1a pure `#![no_std]` (zéro dépendance externe)
 #[inline]
@@ -1046,9 +1045,306 @@ pub fn merge_kog4_containers(
     );
     Ok((out, report))
 }
+
+/// Proposition émise par un module confiné .kox (sans modifier directement les données maîtres)
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KoxEmittedDelta {
+    pub node_index: u32,
+    pub delta_kind: u16,
+    pub weight_score: i64,
+}
+
+/// Erreurs d'exécution déterministe de KoxRegVM
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KoxVmError {
+    OutOfFuel,
+    InvalidOpcode(u8),
+    ProgramCounterOutOfBounds,
+    NodeIndexOutOfBounds,
+    DeltaBufferFull,
+}
+
+/// Machine Virtuelle à Registres 32-bit KOG4.1-Turbo (100 % `#![no_std]` / `#![no_alloc]`)
+pub struct KoxRegVM<'a> {
+    pub regs: [i64; 16],
+    pub pc: usize,
+    pub fuel_remaining: u32,
+    pub filters: &'a [HotNodeFilter8B],
+    pub vecs: &'a [HotVec16D],
+    pub metas: &'a [SemMeta16B],
+    pub emitted_deltas: [KoxEmittedDelta; 16],
+    pub emitted_count: usize,
+}
+/// Courbe d'oubli homéostatique Wu-wei en virgule fixe Q16 (zéro flottant) :
+/// Retourne le facteur d'activation résiduel dans [0..=65535].
+#[inline]
+pub const fn wuwei_retention_q16(dt_ticks: u32, decay_tau_u16: u16) -> u16 {
+    let tau = if decay_tau_u16 == 0 {
+        1
+    } else {
+        decay_tau_u16 as u32
+    };
+    let num = 65_535u64 * (tau as u64);
+    let den = (tau as u64) + (dt_ticks as u64);
+    (num / den) as u16
+}
+impl<'a> KoxRegVM<'a> {
+    pub const fn new(
+        fuel_budget: u32,
+        filters: &'a [HotNodeFilter8B],
+        vecs: &'a [HotVec16D],
+        metas: &'a [SemMeta16B],
+    ) -> Self {
+        Self {
+            regs: [0; 16],
+            pc: 0,
+            fuel_remaining: fuel_budget,
+            filters,
+            vecs,
+            metas,
+            emitted_deltas: [KoxEmittedDelta {
+                node_index: 0,
+                delta_kind: 0,
+                weight_score: 0,
+            }; 16],
+            emitted_count: 0,
+        }
+    }
+
+    /// Encode une instruction 32 bits fixe (utilitaire de construction de bytecode .kox)
+    #[inline]
+    pub const fn encode_inst(op: u8, rd: u8, rs1: u8, rs2: u8, imm12: i16) -> u32 {
+        let u_imm = (imm12 as u16) & 0x0FFF;
+        (op as u32)
+            | (((rd as u32) & 0x0F) << 8)
+            | (((rs1 as u32) & 0x0F) << 12)
+            | (((rs2 as u32) & 0x0F) << 16)
+            | ((u_imm as u32) << 20)
+    }
+
+    /// Exécute un programme `.kox` borné par `fuel_remaining` et renvoie la valeur de `r0`
+    pub fn execute(&mut self, code: &[u32]) -> Result<i64, KoxVmError> {
+        loop {
+            if self.pc >= code.len() {
+                return Err(KoxVmError::ProgramCounterOutOfBounds);
+            }
+            if self.fuel_remaining == 0 {
+                return Err(KoxVmError::OutOfFuel);
+            }
+            self.fuel_remaining -= 1;
+
+            let inst = code[self.pc];
+            self.pc += 1;
+
+            let op = (inst & 0xFF) as u8;
+            let rd = ((inst >> 8) & 0x0F) as usize;
+            let rs1 = ((inst >> 12) & 0x0F) as usize;
+            let rs2 = ((inst >> 16) & 0x0F) as usize;
+            let raw_imm12 = ((inst >> 20) & 0x0FFF) as u16;
+            // Extension de signe 12 bits -> i64
+            let imm12 = if (raw_imm12 & 0x0800) != 0 {
+                (raw_imm12 | 0xF000) as i16 as i64
+            } else {
+                raw_imm12 as i64
+            };
+
+            match op {
+                0x00 => return Ok(self.regs[0]), // HALT
+                0x01 => self.regs[rd] = imm12,   // LOADI
+                0x02 => self.regs[rd] = self.regs[rs1].wrapping_add(self.regs[rs2]), // ADD
+                0x03 => self.regs[rd] = self.regs[rs1].wrapping_sub(self.regs[rs2]), // SUB
+                0x04 => self.regs[rd] = self.regs[rs1].wrapping_mul(self.regs[rs2]), // MUL
+                0x05 => {
+                    let denom = self.regs[rs2];
+                    self.regs[rd] = if denom == 0 {
+                        0
+                    } else {
+                        self.regs[rs1] / denom
+                    };
+                }
+                0x10 => {
+                    // DOT16 rd, rs1, rs2
+                    let i = self.regs[rs1] as usize;
+                    let j = self.regs[rs2] as usize;
+                    if i >= self.vecs.len() || j >= self.vecs.len() {
+                        return Err(KoxVmError::NodeIndexOutOfBounds);
+                    }
+                    self.regs[rd] = self.vecs[i].dot(&self.vecs[j]) as i64;
+                }
+                0x11 => {
+                    // POP16 rd, rs1, rs2 (distance de Hamming sur sign_bits16)
+                    let i = self.regs[rs1] as usize;
+                    let j = self.regs[rs2] as usize;
+                    if i >= self.filters.len() || j >= self.filters.len() {
+                        return Err(KoxVmError::NodeIndexOutOfBounds);
+                    }
+                    let dist =
+                        (self.filters[i].sign_bits16 ^ self.filters[j].sign_bits16).count_ones();
+                    self.regs[rd] = dist as i64;
+                }
+                0x12 => {
+                    // RES075 rd, rs1, rs2 (test exact cos >= 0.75)
+                    let i = self.regs[rs1] as usize;
+                    let j = self.regs[rs2] as usize;
+                    if i >= self.vecs.len()
+                        || j >= self.vecs.len()
+                        || i >= self.metas.len()
+                        || j >= self.metas.len()
+                    {
+                        return Err(KoxVmError::NodeIndexOutOfBounds);
+                    }
+                    let dot = self.vecs[i].dot(&self.vecs[j]);
+                    let ok = cosine_ge_075_exact(
+                        dot,
+                        self.metas[i].norm_sq_div4,
+                        self.metas[j].norm_sq_div4,
+                    );
+                    self.regs[rd] = if ok { 1 } else { 0 };
+                }
+                0x13 => {
+                    // WUWEI rd, rs1 (dt_ticks), rs2 (node_index)
+                    let dt = self.regs[rs1].max(0) as u32;
+                    let idx = self.regs[rs2] as usize;
+                    if idx >= self.metas.len() {
+                        return Err(KoxVmError::NodeIndexOutOfBounds);
+                    }
+                    self.regs[rd] = wuwei_retention_q16(dt, self.metas[idx].decay_tau_u16) as i64;
+                }
+                0x14 => {
+                    // LOAD_LIGHT rd, rs1
+                    let idx = self.regs[rs1] as usize;
+                    if idx >= self.metas.len() {
+                        return Err(KoxVmError::NodeIndexOutOfBounds);
+                    }
+                    self.regs[rd] = self.metas[idx].light_u8 as i64;
+                }
+                0x15 => {
+                    // LOAD_CONF rd, rs1
+                    let idx = self.regs[rs1] as usize;
+                    if idx >= self.metas.len() {
+                        return Err(KoxVmError::NodeIndexOutOfBounds);
+                    }
+                    self.regs[rd] = self.metas[idx].confidence_u8 as i64;
+                }
+                0x20 => {
+                    // JGT rs1, rs2, off12
+                    if self.regs[rs1] > self.regs[rs2] {
+                        let target = (self.pc as isize) + (imm12 as isize);
+                        if target < 0 || (target as usize) >= code.len() {
+                            return Err(KoxVmError::ProgramCounterOutOfBounds);
+                        }
+                        self.pc = target as usize;
+                    }
+                }
+                0x21 => {
+                    // JEQ rs1, rs2, off12
+                    if self.regs[rs1] == self.regs[rs2] {
+                        let target = (self.pc as isize) + (imm12 as isize);
+                        if target < 0 || (target as usize) >= code.len() {
+                            return Err(KoxVmError::ProgramCounterOutOfBounds);
+                        }
+                        self.pc = target as usize;
+                    }
+                }
+                0x30 => {
+                    // EMIT_DELTA rd(node_reg), rs1(score_reg), imm12(delta_kind)
+                    if self.emitted_count >= self.emitted_deltas.len() {
+                        return Err(KoxVmError::DeltaBufferFull);
+                    }
+                    let node_idx = self.regs[rd].max(0) as u32;
+                    let score = self.regs[rs1];
+                    self.emitted_deltas[self.emitted_count] = KoxEmittedDelta {
+                        node_index: node_idx,
+                        delta_kind: raw_imm12,
+                        weight_score: score,
+                    };
+                    self.emitted_count += 1;
+                }
+                other => return Err(KoxVmError::InvalidOpcode(other)),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn test_kox_reg_vm_execution_and_fuel() {
+        let va = HotVec16D::new_clamped([
+            90, 70, 50, 30, 10, 5, 0, -5, -10, -30, -50, -70, -90, 10, 20, 30,
+        ]);
+        let vb = HotVec16D::new_clamped([
+            88, 68, 48, 28, 12, 6, 1, -4, -11, -28, -48, -68, -88, 11, 21, 29,
+        ]);
+
+        let filters = [
+            HotNodeFilter8B::pack(
+                1,
+                5,
+                TaoPolarity::YangPlay,
+                2,
+                CoverageState::Affirmed,
+                PhaseState::Stable,
+                &va.vec_16d,
+            ),
+            HotNodeFilter8B::pack(
+                1,
+                6,
+                TaoPolarity::YangPlay,
+                2,
+                CoverageState::Affirmed,
+                PhaseState::Growing,
+                &vb.vec_16d,
+            ),
+        ];
+        let vecs = [va, vb];
+        let metas = [
+            SemMeta16B {
+                norm_sq_div4: va.norm_sq_div4(),
+                confidence_u8: 210,
+                light_u8: 95,
+                decay_tau_u16: 1000,
+                ..Default::default()
+            },
+            SemMeta16B {
+                norm_sq_div4: vb.norm_sq_div4(),
+                confidence_u8: 195,
+                light_u8: 80,
+                decay_tau_u16: 1000,
+                ..Default::default()
+            },
+        ];
+
+        // Programme .kox :
+        // r1 = 0 (node A), r2 = 1 (node B)
+        // r3 = RES075(r1, r2) -> vaut 1 si cos >= 0.75
+        // Si r3 == r4(0), saute à HALT
+        // Sinon r5 = DOT16(r1, r2), EMIT_DELTA(node=r1, score=r5, kind=1), r0 = r5, HALT
+        let program = [
+            KoxRegVM::encode_inst(0x01, 1, 0, 0, 0), // LOADI r1, 0
+            KoxRegVM::encode_inst(0x01, 2, 0, 0, 1), // LOADI r2, 1
+            KoxRegVM::encode_inst(0x12, 3, 1, 2, 0), // RES075 r3, r1, r2
+            KoxRegVM::encode_inst(0x21, 0, 3, 4, 3), // JEQ r3, r4(0), +3 -> saut HALT
+            KoxRegVM::encode_inst(0x10, 5, 1, 2, 0), // DOT16 r5, r1, r2
+            KoxRegVM::encode_inst(0x30, 1, 5, 0, 1), // EMIT_DELTA node=r1, score=r5, kind=1
+            KoxRegVM::encode_inst(0x02, 0, 5, 4, 0), // ADD r0, r5, r4(0)
+            KoxRegVM::encode_inst(0x00, 0, 0, 0, 0), // HALT
+        ];
+
+        let mut vm = KoxRegVM::new(32, &filters, &vecs, &metas);
+        let res = vm.execute(&program).expect("VM execution should succeed");
+        assert!(res > 0);
+        assert_eq!(vm.emitted_count, 1);
+        assert_eq!(vm.emitted_deltas[0].node_index, 0);
+        assert_eq!(vm.emitted_deltas[0].delta_kind, 1);
+        assert_eq!(vm.emitted_deltas[0].weight_score, res);
+
+        // Vérifie la coupure déterministe OutOfFuel si budget insuffisant
+        let mut starved_vm = KoxRegVM::new(3, &filters, &vecs, &metas);
+        assert_eq!(starved_vm.execute(&program), Err(KoxVmError::OutOfFuel));
+    }
 
     #[test]
     fn test_pending_block_and_photosynthesis() {
