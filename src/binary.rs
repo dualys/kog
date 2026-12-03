@@ -425,10 +425,233 @@ const _: () = {
     assert!(size_of::<KeySeparatedL2Block>() == 1024);
     assert!(size_of::<PendingBlock256B>() == 256);
 };
+extern crate alloc;
+use alloc::vec;
+use alloc::vec::Vec;
+
+/// Représentation en mémoire d'un nœud prêt à être sérialisé dans KOG4.1-Turbo
+pub struct Kog4NodeInput {
+    pub filter: HotNodeFilter8B,
+    pub vec: HotVec16D,
+    pub meta: SemMeta16B,
+    pub body: GeomNodeBody48B,
+    pub key_hash64: u64,
+}
+
+/// Encode une collection de nœuds en un conteneur binaire complet KOG4.1-Turbo
+/// avec double secteur atomique 4 KiB (Slot A + Slot B) et index déterministe Radix-256 + L2 séparé.
+pub fn encode_kog4(
+    immutable_seed: [u8; 32],
+    now_epoch: u64,
+    generation: u64,
+    edge_count: u32,
+    nodes: &mut [Kog4NodeInput],
+) -> Vec<u8> {
+    // 1. Trie les nœuds par key_hash64 croissant pour l'index déterministe L2
+    nodes.sort_by_key(|n| n.key_hash64);
+    let node_count = nodes.len() as u32;
+
+    // 2. Construit la table Radix-256 et les blocs KeySeparatedL2Block (64 clés par bloc)
+    let mut radix = Radix256Table::default();
+    let num_blocks = nodes.len().div_ceil(64);
+    let mut l2_blocks = vec![
+        KeySeparatedL2Block {
+            keys: [u64::MAX; 64],
+            targets: [0; 64],
+        };
+        num_blocks
+    ];
+
+    for (idx, node) in nodes.iter().enumerate() {
+        let b_idx = idx / 64;
+        let slot = idx % 64;
+        l2_blocks[b_idx].keys[slot] = node.key_hash64;
+        l2_blocks[b_idx].targets[slot] = idx as u64;
+
+        let prefix = (node.key_hash64 >> 56) as usize;
+        if radix.buckets[prefix].entry_count == 0 {
+            radix.buckets[prefix].start_block = b_idx as u32;
+        }
+        radix.buckets[prefix].entry_count += 1;
+    }
+
+    // 3. Calcule les offsets alignés de chaque colonne
+    let base_offset = (SECTOR_4K * 2) as u64; // 0x2000
+    let off_hot_filter = base_offset;
+    let bytes_hot_filter = (nodes.len() * size_of::<HotNodeFilter8B>()) as u64;
+
+    let off_hot_vec = off_hot_filter + bytes_hot_filter;
+    let bytes_hot_vec = (nodes.len() * size_of::<HotVec16D>()) as u64;
+
+    let off_sem_meta = off_hot_vec + bytes_hot_vec;
+    let bytes_sem_meta = (nodes.len() * size_of::<SemMeta16B>()) as u64;
+
+    let off_body = off_sem_meta + bytes_sem_meta;
+    let bytes_body = (nodes.len() * size_of::<GeomNodeBody48B>()) as u64;
+
+    let off_l2 = off_body + bytes_body;
+    let bytes_l2 = (l2_blocks.len() * size_of::<KeySeparatedL2Block>()) as u64;
+
+    let total_size = (off_l2 + bytes_l2) as usize;
+    let mut out = vec![0u8; total_size];
+
+    // 4. Prépare l'en-tête et l'ancre vivante
+    let mut hdr = KogHeaderV4::new(node_count, edge_count, generation);
+    hdr.off_hot_filter = off_hot_filter;
+    hdr.off_footer_dir = off_l2;
+    hdr.crc32c = hdr.compute_crc();
+
+    let anchor = LivingStateAnchorV4 {
+        immutable_seed,
+        now_epoch,
+        off_hot_vec,
+        sap_pool_u32: 0,
+        pending_proposals: 0,
+        off_sem_meta: (off_sem_meta - base_offset) as u32,
+        drift_u16: 0,
+        vitality_u16: u16::MAX,
+    };
+
+    // 5. Écrit les deux secteurs atomiques de 4 KiB (Slot A: 0..4096, Slot B: 4096..8192)
+    for slot_idx in 0..2 {
+        let sector_start = slot_idx * SECTOR_4K;
+        unsafe {
+            core::ptr::write_unaligned(out.as_mut_ptr().add(sector_start) as *mut KogHeaderV4, hdr);
+            core::ptr::write_unaligned(
+                out.as_mut_ptr().add(sector_start + 64) as *mut LivingStateAnchorV4,
+                anchor,
+            );
+            core::ptr::write_unaligned(
+                out.as_mut_ptr().add(sector_start + 128) as *mut Radix256Table,
+                radix,
+            );
+        }
+    }
+
+    // 6. Écrit les colonnes contiguës (SoA)
+    for (i, node) in nodes.iter().enumerate() {
+        unsafe {
+            core::ptr::write_unaligned(
+                out.as_mut_ptr()
+                    .add(off_hot_filter as usize + i * size_of::<HotNodeFilter8B>())
+                    as *mut HotNodeFilter8B,
+                node.filter,
+            );
+            core::ptr::write_unaligned(
+                out.as_mut_ptr()
+                    .add(off_hot_vec as usize + i * size_of::<HotVec16D>())
+                    as *mut HotVec16D,
+                node.vec,
+            );
+            core::ptr::write_unaligned(
+                out.as_mut_ptr()
+                    .add(off_sem_meta as usize + i * size_of::<SemMeta16B>())
+                    as *mut SemMeta16B,
+                node.meta,
+            );
+            core::ptr::write_unaligned(
+                out.as_mut_ptr()
+                    .add(off_body as usize + i * size_of::<GeomNodeBody48B>())
+                    as *mut GeomNodeBody48B,
+                node.body,
+            );
+        }
+    }
+
+    // 7. Écrit les blocs d'index L2 à clés séparées
+    for (b_idx, blk) in l2_blocks.iter().enumerate() {
+        unsafe {
+            core::ptr::write_unaligned(
+                out.as_mut_ptr()
+                    .add(off_l2 as usize + b_idx * size_of::<KeySeparatedL2Block>())
+                    as *mut KeySeparatedL2Block,
+                *blk,
+            );
+        }
+    }
+
+    out
+}
+
+/// Recherche déterministe O(1) + recherche binaire L2 dans un buffer .kog zéro-copie
+pub fn lookup_node_index(buf: &[u8], key_hash64: u64) -> Option<u32> {
+    if buf.len() < SECTOR_4K * 2 {
+        return None;
+    }
+    let sector_a: &[u8; SECTOR_4K] = buf[0..SECTOR_4K].try_into().ok()?;
+    let sector_b: &[u8; SECTOR_4K] = buf[SECTOR_4K..SECTOR_4K * 2].try_into().ok()?;
+    let (active_slot, hdr, _) = select_active_sector(sector_a, sector_b)?;
+
+    let sector_offset = (active_slot as usize) * SECTOR_4K;
+    let radix = unsafe {
+        core::ptr::read_unaligned(buf.as_ptr().add(sector_offset + 128) as *const Radix256Table)
+    };
+    let bucket = radix.bucket_for(key_hash64);
+    if bucket.entry_count == 0 {
+        return None;
+    }
+
+    let l2_base = hdr.off_footer_dir as usize;
+    let blocks_to_scan = (bucket.entry_count as usize).div_ceil(64) + 1;
+    for offset_blk in 0..blocks_to_scan {
+        let blk_idx = bucket.start_block as usize + offset_blk;
+        let byte_pos = l2_base.checked_add(blk_idx * size_of::<KeySeparatedL2Block>())?;
+        if byte_pos + size_of::<KeySeparatedL2Block>() > buf.len() {
+            break;
+        }
+        let blk = unsafe {
+            core::ptr::read_unaligned(buf.as_ptr().add(byte_pos) as *const KeySeparatedL2Block)
+        };
+        if let Some(target) = blk.lookup(64, key_hash64) {
+            return Some(target as u32);
+        }
+    }
+    None
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn test_kog4_roundtrip_and_power_cut_recovery() {
+        let seed = [0xAB; 32];
+        let vec = HotVec16D::new_clamped([42; 16]);
+        let filter = HotNodeFilter8B::pack(
+            1,
+            6,
+            TaoPolarity::YangPlay,
+            2,
+            CoverageState::Affirmed,
+            PhaseState::Growing,
+            &vec.vec_16d,
+        );
+        let mut nodes = alloc::vec![Kog4NodeInput {
+            filter,
+            vec,
+            meta: SemMeta16B {
+                norm_sq_div4: vec.norm_sq_div4(),
+                confidence_u8: 220,
+                ..Default::default()
+            },
+            body: GeomNodeBody48B {
+                node_id: 1,
+                geom_dim: 2,
+                modal_mask: 0b0111,
+                ..Default::default()
+            },
+            key_hash64: 0x1234_5678_9ABC_DEF0,
+        }];
+
+        let mut blob = encode_kog4(seed, 1_764_720_000, 1, 0, &mut nodes);
+        assert_eq!(lookup_node_index(&blob, 0x1234_5678_9ABC_DEF0), Some(0));
+        assert_eq!(lookup_node_index(&blob, 0xFFFF_0000_0000_0001), None);
+
+        // Simule une coupure de courant corrompant le secteur 0 (Slot A)
+        blob[10] ^= 0xFF;
+        // Le lecteur bascule automatiquement sur le secteur 1 (Slot B) intact !
+        assert_eq!(lookup_node_index(&blob, 0x1234_5678_9ABC_DEF0), Some(0));
+    }
+
     #[test]
     fn test_popcnt_and_exact_cosine() {
         let a = HotVec16D::new_clamped([
