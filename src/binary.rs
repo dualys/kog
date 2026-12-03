@@ -1,7 +1,7 @@
 //! Noyau binaire KOG4.1-Turbo — 100 % `#![no_std]` / `#![no_alloc]`, zéro-copie, Little-Endian canonique.
 
 use core::mem::{align_of, size_of};
-
+use alloc::format;
 pub const KOG4_MAGIC: [u8; 4] = *b"KOG4";
 pub const KOG4_VERSION: u16 = 1;
 pub const SECTOR_4K: usize = 4096;
@@ -608,10 +608,194 @@ pub fn lookup_node_index(buf: &[u8], key_hash64: u64) -> Option<u32> {
     }
     None
 }
+use crate::model::{KogBook, KogLesson};
+
+/// Hachage déterministe 64 bits FNV-1a pure `#![no_std]` (zéro dépendance externe)
+#[inline]
+pub const fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut i = 0;
+    while i < bytes.len() {
+        hash ^= bytes[i] as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+        i += 1;
+    }
+    hash
+}
+
+/// Projette un texte UTF-8 vers un vecteur sémantique 16D borné [-127, 127] (100 % `#![no_std]`)
+pub fn embed_text_16d(text: &str) -> HotVec16D {
+    let mut acc = [0i32; 16];
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return HotVec16D::default();
+    }
+    for (i, window) in bytes.windows(3).enumerate() {
+        let h = fnv1a_64(window);
+        let dim = (h as usize) & 0x0F;
+        let sign = if ((h >> 8) & 1) == 0 { 1 } else { -1 };
+        let weight = 1 + ((i & 3) as i32);
+        acc[dim] += sign * weight;
+    }
+    let max_abs = acc.iter().map(|v| v.abs()).max().unwrap_or(1).max(1);
+    let mut raw = [0i8; 16];
+    for i in 0..16 {
+        raw[i] = ((acc[i] * 127) / max_abs).clamp(-127, 127) as i8;
+    }
+    HotVec16D::new_clamped(raw)
+}
+
+/// Compile un KogBook et ses chapitres KogLesson en conteneur binaire KOG4.1-Turbo
+pub fn pack_book_to_kog4(book: &KogBook, chapters: &[KogLesson], now_epoch: u64) -> Vec<u8> {
+    let mut seed = [0u8; 32];
+    let h1 = fnv1a_64(book.slug.as_bytes()).to_le_bytes();
+    let h2 = fnv1a_64(book.title.as_bytes()).to_le_bytes();
+    let h3 = fnv1a_64(book.family.as_bytes()).to_le_bytes();
+    let h4 = fnv1a_64(book.commission.as_bytes()).to_le_bytes();
+    seed[0..8].copy_from_slice(&h1);
+    seed[8..16].copy_from_slice(&h2);
+    seed[16..24].copy_from_slice(&h3);
+    seed[24..32].copy_from_slice(&h4);
+
+    let mut nodes = Vec::with_capacity(chapters.len() + 1);
+
+    // Nœud 0 : Racine du livre (profondeur 1 = Étincelle / Vue d'ensemble)
+    let root_vec = embed_text_16d(&format!("{} {}", book.title, book.commission));
+    let mut root_hash = [0u8; 16];
+    root_hash[0..8].copy_from_slice(&h1);
+    root_hash[8..16].copy_from_slice(&h2);
+
+    nodes.push(Kog4NodeInput {
+        filter: HotNodeFilter8B::pack(
+            1,
+            1,
+            TaoPolarity::YangPlay,
+            2,
+            CoverageState::Affirmed,
+            PhaseState::Stable,
+            &root_vec.vec_16d,
+        ),
+        vec: root_vec,
+        meta: SemMeta16B {
+            norm_sq_div4: root_vec.norm_sq_div4(),
+            resonance_u16: 49_152,
+            decay_tau_u16: 10_000,
+            confidence_u8: 255,
+            activation_u8: 255,
+            light_u8: 64,
+            scale_q4_4: 16,
+            ..Default::default()
+        },
+        body: GeomNodeBody48B {
+            node_id: 1,
+            parent_id: 0,
+            content_hash: root_hash,
+            geom_dim: 2,
+            modal_mask: 0b0001,
+            governance_zone: 3, // Graine immuable
+            ..Default::default()
+        },
+        key_hash64: fnv1a_64(book.slug.as_bytes()),
+    });
+
+    // Nœuds 1..N : Chapitres .kog (profondeur graduée 3..=8 selon richesse du chapitre)
+    for (idx, lesson) in chapters.iter().enumerate() {
+        let combined = format!(
+            "{} {} {} {}",
+            lesson.title,
+            lesson.essence,
+            lesson.example.as_str(),
+            lesson.question.as_str(),
+        );
+        let vec = embed_text_16d(&combined);
+        let depth = match lesson.essence.len() {
+            0..=150 => 3,
+            151..=450 => 5,
+            451..=1200 => 6,
+            _ => 8,
+        };
+        let mut ch_hash = [0u8; 16];
+        let kh = fnv1a_64(lesson.slug.as_bytes());
+        ch_hash[0..8].copy_from_slice(&kh.to_le_bytes());
+        ch_hash[8..16].copy_from_slice(&fnv1a_64(lesson.essence.as_bytes()).to_le_bytes());
+
+        nodes.push(Kog4NodeInput {
+            filter: HotNodeFilter8B::pack(
+                1,
+                depth,
+                TaoPolarity::YangPlay,
+                1,
+                CoverageState::Affirmed,
+                PhaseState::Growing,
+                &vec.vec_16d,
+            ),
+            vec,
+            meta: SemMeta16B {
+                norm_sq_div4: vec.norm_sq_div4(),
+                resonance_u16: 49_152,
+                decay_tau_u16: 5_000,
+                confidence_u8: 200,
+                activation_u8: 180,
+                light_u8: 32,
+                scale_q4_4: 16,
+                ..Default::default()
+            },
+            body: GeomNodeBody48B {
+                node_id: (idx + 2) as u64,
+                parent_id: 1,
+                content_hash: ch_hash,
+                geom_dim: 2,
+                modal_mask: 0b0001,
+                governance_zone: 1,
+                ..Default::default()
+            },
+            key_hash64: kh,
+        });
+    }
+
+    encode_kog4(seed, now_epoch, 1, chapters.len() as u32, &mut nodes)
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_pending_block_and_photosynthesis() {
+        let mut pending = PendingBlock256B::default();
+        assert!(pending.push(0xAA00_0000_0000_0015, 1024));
+        assert!(pending.push(0xBB00_0000_0000_002A, 2048));
+
+        let mut matches = [0usize; 28];
+        let count = pending.find_candidates(0xCC00_0000_0000_002A, &mut matches);
+        assert_eq!(count, 1);
+        assert_eq!(pending.target_offsets[matches[0]], 2048);
+
+        let mut meta = SemMeta16B {
+            confidence_u8: 100,
+            activation_u8: 50,
+            light_u8: 90,
+            decay_tau_u16: 1000,
+            ..Default::default()
+        };
+        let mut anchor = LivingStateAnchorV4 {
+            immutable_seed: [0; 32],
+            now_epoch: 10,
+            off_hot_vec: 0x2000,
+            sap_pool_u32: 0,
+            pending_proposals: 0,
+            off_sem_meta: 64,
+            drift_u16: 0,
+            vitality_u16: 1000,
+        };
+
+        // 90 + 64 = 154 >= 128 -> déclenche la photosynthèse
+        assert!(apply_photosynthesis(&mut meta, &mut anchor, 64));
+        assert_eq!(meta.confidence_u8, 106);
+        assert_eq!(anchor.sap_pool_u32, 128);
+        assert_eq!(wuwei_retention_q16(1000, 1000), 32_767);
+    }
+
     #[test]
     fn test_kog4_roundtrip_and_power_cut_recovery() {
         let seed = [0xAB; 32];
@@ -650,6 +834,88 @@ mod tests {
         blob[10] ^= 0xFF;
         // Le lecteur bascule automatiquement sur le secteur 1 (Slot B) intact !
         assert_eq!(lookup_node_index(&blob, 0x1234_5678_9ABC_DEF0), Some(0));
+    }
+
+    impl Default for PendingBlock256B {
+        fn default() -> Self {
+            Self {
+                used_count: 0,
+                flags: 0,
+                reserved: 0,
+                ctrl_tags: [0x80; 28], // Bit 7 = 1 signifie slot vide
+                target_offsets: [0; 28],
+            }
+        }
+    }
+
+    impl PendingBlock256B {
+        /// Insère une entrée dans le bloc incrémental (max 28 entrées)
+        #[inline]
+        pub fn push(&mut self, key_hash64: u64, target_offset: u64) -> bool {
+            let idx = self.used_count as usize;
+            if idx >= 28 {
+                return false;
+            }
+            self.ctrl_tags[idx] = (key_hash64 & 0x7F) as u8;
+            self.target_offsets[idx] = target_offset;
+            self.used_count += 1;
+            true
+        }
+
+        /// Recherche rapide par empreinte 7 bits dans ctrl_tags avant de lire target_offsets
+        #[inline]
+        pub fn find_candidates(&self, key_hash64: u64, out_indices: &mut [usize; 28]) -> usize {
+            let tag = (key_hash64 & 0x7F) as u8;
+            let len = (self.used_count as usize).min(28);
+            let mut found = 0;
+            let mut i = 0;
+            while i < len {
+                if self.ctrl_tags[i] == tag {
+                    out_indices[found] = i;
+                    found += 1;
+                }
+                i += 1;
+            }
+            found
+        }
+    }
+
+    /// Photosynthèse cognitive (100 % entiers saturants) :
+    /// L'attention humaine sur les feuilles (Yang) nourrit les racines (Yin) dès que light_u8 >= 128.
+    #[inline]
+    pub fn apply_photosynthesis(
+        meta: &mut SemMeta16B,
+        anchor: &mut LivingStateAnchorV4,
+        light_delta: u8,
+    ) -> bool {
+        let total_light = (meta.light_u8 as u16) + (light_delta as u16);
+        if total_light >= 128 {
+            meta.light_u8 = (total_light - 128).min(255) as u8;
+            meta.confidence_u8 = meta.confidence_u8.saturating_add(6);
+            meta.activation_u8 = meta.activation_u8.saturating_add(16);
+            anchor.sap_pool_u32 = anchor.sap_pool_u32.saturating_add(128);
+            anchor.vitality_u16 = anchor.vitality_u16.saturating_add(32);
+            true
+        } else {
+            meta.light_u8 = total_light as u8;
+            meta.activation_u8 = meta.activation_u8.saturating_add(light_delta >> 1);
+            false
+        }
+    }
+
+    /// Courbe d'oubli homéostatique Wu-wei en virgule fixe Q16 (zéro flottant) :
+    /// Retourne le facteur d'activation résiduel dans [0..=65535].
+    #[inline]
+    pub const fn wuwei_retention_q16(dt_ticks: u32, decay_tau_u16: u16) -> u16 {
+        let tau = if decay_tau_u16 == 0 {
+            1
+        } else {
+            decay_tau_u16 as u32
+        };
+        // Approximation rationnelle Pade-1 en entiers : 65535 * tau / (tau + dt)
+        let num = 65_535u64 * (tau as u64);
+        let den = (tau as u64) + (dt_ticks as u64);
+        (num / den) as u16
     }
 
     #[test]
