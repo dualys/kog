@@ -3,6 +3,7 @@ use kog::binary::{
     SECTOR_4K, compute_resonance_report, merge_kog4_containers, pack_book_to_kog4,
     select_active_sector, unpack_kog4_nodes,
 };
+use kog::html::render_book_html;
 use kog::{KogBook, KogLesson};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -69,6 +70,35 @@ fn run_merge(left_path: &Path, right_path: &Path, output_path: &Path) -> Result<
     Ok(())
 }
 
+fn run_html(input_path: &Path, output_path: &Path) -> Result<(), String> {
+    let raw_book = fs::read_to_string(input_path)
+        .map_err(|e| format!("Cannot read {}: {e}", input_path.display()))?;
+    let book =
+        KogBook::from_kogbook(&raw_book).map_err(|e| format!("Invalid .kogbook format: {e:?}"))?;
+
+    let base_dir = input_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut lessons = Vec::with_capacity(book.chapters.len());
+    for chapter_file in &book.chapters {
+        let chapter_path = base_dir.join(chapter_file);
+        let raw_lesson = fs::read_to_string(&chapter_path)
+            .map_err(|e| format!("Cannot read chapter {}: {e}", chapter_path.display()))?;
+        let lesson = KogLesson::from_kog(&raw_lesson)
+            .map_err(|e| format!("Invalid .kog chapter {}: {e:?}", chapter_path.display()))?;
+        lessons.push(lesson);
+    }
+
+    let html_doc = render_book_html(&book, &lessons);
+    fs::write(output_path, html_doc)
+        .map_err(|e| format!("Cannot write {}: {e}", output_path.display()))?;
+
+    println!(
+        "Exported standalone HTML5 Cassette reader -> {} ({} chapters)",
+        output_path.display(),
+        lessons.len()
+    );
+    Ok(())
+}
+
 fn main() {
     let matches = Command::new("kog")
         .version(env!("CARGO_PKG_VERSION"))
@@ -93,6 +123,18 @@ fn main() {
                         .help("Output merged .kog file path"),
                 ),
         )
+        .subcommand(
+         Command::new("html")
+             .about("Export a .kogbook into a standalone offline HTML5 Cassette & 9-Depth reader")
+             .arg(Arg::new("input").required(true).help("Path to the source .kogbook file"))
+             .arg(
+                 Arg::new("output")
+                     .short('o')
+                     .long("output")
+                     .required(true)
+                     .help("Output .html file path"),
+             ),
+     )
         .subcommand(
             Command::new("pack")
                 .about(
@@ -123,6 +165,15 @@ fn main() {
         .get_matches();
 
     match matches.subcommand() {
+        Some(("html", sub)) => {
+            let input = PathBuf::from(sub.get_one::<String>("input").expect("input required"));
+            let output = PathBuf::from(sub.get_one::<String>("output").expect("output required"));
+            if let Err(err) = run_html(&input, &output) {
+                eprintln!("Error exporting HTML {}: {err}", input.display());
+                std::process::exit(1);
+            }
+        }
+
         Some(("resonate", sub)) => {
             let left = PathBuf::from(sub.get_one::<String>("left").expect("left required"));
             let right = PathBuf::from(sub.get_one::<String>("right").expect("right required"));

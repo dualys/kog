@@ -3,6 +3,7 @@ pub mod export;
 pub mod model;
 pub use model::{KogBook, KogBridge, KogLesson, MarginConfig, ParseError, PrintProfile};
 pub mod binary;
+pub mod html;
 #[cfg(test)]
 mod tests {
     use super::*;

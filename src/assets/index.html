@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="fr" data-polarity="yang">
+
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{TITLE}} — Lecteur KOG4.1-Turbo</title>
+    <style>
+        {{STYLE}}
+    </style>
+</head>
+
+<body>
+
+    <nav class="cassette-bar">
+        <div class="cassette-controls" role="group" aria-label="Cassette Chronologique">
+            <button class="cassette-btn" data-mode="genese" onclick="setMode('genese')">&#9194; REW Genèse</button>
+            <button class="cassette-btn active" data-mode="yang" onclick="setMode('yang')">&#9654; PLAY Yang</button>
+            <button class="cassette-btn" data-mode="yin" onclick="setMode('yin')">&#9775; YIN Ombre</button>
+            <button class="cassette-btn" data-mode="horizon" onclick="setMode('horizon')">&#9193; FF Horizon</button>
+        </div>
+        <div class="depth-control">
+            <label for="depthSlider">Profondeur :</label>
+            <input id="depthSlider" type="range" min="1" max="9" value="9" oninput="setDepth(this.value)">
+            <strong id="depthLabel">9/9 (Laboratoire)</strong>
+        </div>
+        <div class="sap-meter" id="sapMeter">&#9728; Sève : 0</div>
+    </nav>
+
+    <main class="container">
+        <section class="cover">
+            <div class="family">Sanctuaire {{FAMILY}} &bull; Format Vivant KOG4.1-Turbo</div>
+            <h1>{{TITLE}}</h1>
+            <p class="subtitle">{{SUBTITLE}}</p>
+            <p class="muted">{{COMMISSION}}</p>
+        </section>
+
+        <section class="toc">
+            <h3>Table des matières ({{CHAPTER_COUNT}} chapitres)</h3>
+            <ul>{{TOC}}</ul>
+        </section>
+
+        {{CHAPTERS}}
+    </main>
+
+    <script>
+        {{SCRIPT}}
+    </script>
+</body>
+
+</html>
