@@ -1,15 +1,98 @@
 use clap::{Arg, Command};
-use kog::binary::{SECTOR_4K, pack_book_to_kog4, select_active_sector};
+use kog::binary::{
+    SECTOR_4K, compute_resonance_report, merge_kog4_containers, pack_book_to_kog4,
+    select_active_sector, unpack_kog4_nodes,
+};
 use kog::{KogBook, KogLesson};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+fn run_resonate(left_path: &Path, right_path: &Path) -> Result<(), String> {
+    let buf_a =
+        fs::read(left_path).map_err(|e| format!("Cannot read {}: {e}", left_path.display()))?;
+    let buf_b =
+        fs::read(right_path).map_err(|e| format!("Cannot read {}: {e}", right_path.display()))?;
+
+    let (_, _, nodes_a) = unpack_kog4_nodes(&buf_a).map_err(|e| e.to_string())?;
+    let (_, _, nodes_b) = unpack_kog4_nodes(&buf_b).map_err(|e| e.to_string())?;
+    let report = compute_resonance_report(&nodes_a, &nodes_b);
+
+    let prune_pct = if report.total_pairs > 0 {
+        (report.pruned_by_popcnt as f64 / report.total_pairs as f64) * 100.0
+    } else {
+        0.0
+    };
+
+    println!(
+        "Resonance Scan : {} x {} = {} candidate pairs",
+        report.left_nodes, report.right_nodes, report.total_pairs
+    );
+    println!(
+        "POPCNT Pruned  : {} pairs skipped ({:.1}% saved before 16D dot product)",
+        report.pruned_by_popcnt, prune_pct
+    );
+    println!(
+        "Creative Links : {} Overlays (>=0.968), {} Bridges (>=0.75), {} Dialectics (<=-0.50)",
+        report.overlays, report.bridges, report.dialectics
+    );
+    Ok(())
+}
+
+fn run_merge(left_path: &Path, right_path: &Path, output_path: &Path) -> Result<(), String> {
+    let buf_a =
+        fs::read(left_path).map_err(|e| format!("Cannot read {}: {e}", left_path.display()))?;
+    let buf_b =
+        fs::read(right_path).map_err(|e| format!("Cannot read {}: {e}", right_path.display()))?;
+
+    let now_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let (merged_blob, report) =
+        merge_kog4_containers(&buf_a, &buf_b, now_epoch).map_err(|e| e.to_string())?;
+    fs::write(output_path, &merged_blob)
+        .map_err(|e| format!("Cannot write {}: {e}", output_path.display()))?;
+
+    println!(
+        "Merged {} + {} -> {} ({} bytes)",
+        left_path.display(),
+        right_path.display(),
+        output_path.display(),
+        merged_blob.len()
+    );
+    println!(
+        "Creative Ops   : {} Overlays, {} Bridges, {} Dialectics (4D synthesis nodes generated)",
+        report.overlays, report.bridges, report.dialectics
+    );
+    Ok(())
+}
 
 fn main() {
     let matches = Command::new("kog")
         .version(env!("CARGO_PKG_VERSION"))
         .about("Kōgnitara Object Geometry (.kog) — KOG4.1-Turbo compiler & inspector")
         .subcommand_required(true)
+        .subcommand(
+            Command::new("resonate")
+                .about("Compute POPCNT-pruned semantic resonance (Overlay/Bridge/Dialectic) between two .kog files")
+                .arg(Arg::new("left").required(true).help("First .kog file"))
+                .arg(Arg::new("right").required(true).help("Second .kog file")),
+        )
+        .subcommand(
+            Command::new("merge")
+                .about("Semantically merge two KOG4.1-Turbo containers into a new 4D layered .kog file")
+                .arg(Arg::new("left").required(true).help("First .kog file"))
+                .arg(Arg::new("right").required(true).help("Second .kog file"))
+                .arg(
+                    Arg::new("output")
+                        .short('o')
+                        .long("output")
+                        .required(true)
+                        .help("Output merged .kog file path"),
+                ),
+        )
         .subcommand(
             Command::new("pack")
                 .about(
@@ -40,6 +123,23 @@ fn main() {
         .get_matches();
 
     match matches.subcommand() {
+        Some(("resonate", sub)) => {
+            let left = PathBuf::from(sub.get_one::<String>("left").expect("left required"));
+            let right = PathBuf::from(sub.get_one::<String>("right").expect("right required"));
+            if let Err(err) = run_resonate(&left, &right) {
+                eprintln!("Error computing resonance: {err}");
+                std::process::exit(1);
+            }
+        }
+        Some(("merge", sub)) => {
+            let left = PathBuf::from(sub.get_one::<String>("left").expect("left required"));
+            let right = PathBuf::from(sub.get_one::<String>("right").expect("right required"));
+            let output = PathBuf::from(sub.get_one::<String>("output").expect("output required"));
+            if let Err(err) = run_merge(&left, &right, &output) {
+                eprintln!("Error merging containers: {err}");
+                std::process::exit(1);
+            }
+        }
         Some(("pack", sub)) => {
             let input_path = PathBuf::from(sub.get_one::<String>("input").expect("input required"));
             let output_path =

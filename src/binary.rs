@@ -1,7 +1,7 @@
 //! Noyau binaire KOG4.1-Turbo — 100 % `#![no_std]` / `#![no_alloc]`, zéro-copie, Little-Endian canonique.
 
-use core::mem::{align_of, size_of};
 use alloc::format;
+use core::mem::{align_of, size_of};
 pub const KOG4_MAGIC: [u8; 4] = *b"KOG4";
 pub const KOG4_VERSION: u16 = 1;
 pub const SECTOR_4K: usize = 4096;
@@ -755,7 +755,297 @@ pub fn pack_book_to_kog4(book: &KogBook, chapters: &[KogLesson], now_epoch: u64)
 
     encode_kog4(seed, now_epoch, 1, chapters.len() as u32, &mut nodes)
 }
+/// Opérateurs de fusion créative KOG4.1-Turbo
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FusionOp {
+    Overlay,   // cos >= 0.968 : concepts quasi identiques fusionnés sur Layer 1
+    Bridge,    // 0.75 <= cos < 0.968 : pont d'analogie créé entre deux domaines
+    Dialectic, // cos <= -0.50 : tension féconde / synthèse dialectique générée
+}
 
+/// Lien de résonance découvert entre deux nœuds de deux conteneurs .kog
+#[derive(Debug, Clone, Copy)]
+pub struct ResonanceMatch {
+    pub left_node_id: u64,
+    pub right_node_id: u64,
+    pub op: FusionOp,
+    pub dot_product: i32,
+}
+
+/// Rapport complet d'analyse ou de fusion entre deux fichiers KOG4.1-Turbo
+#[derive(Debug, Default)]
+pub struct FusionReport {
+    pub left_nodes: usize,
+    pub right_nodes: usize,
+    pub total_pairs: usize,
+    pub pruned_by_popcnt: usize,
+    pub overlays: usize,
+    pub bridges: usize,
+    pub dialectics: usize,
+    pub matches: Vec<ResonanceMatch>,
+}
+
+/// Test exact en entiers 64 bits : cos(A, B) >= 0.968 <=> 1024 * dot^2 >= 960 * nA * nB
+#[inline]
+pub const fn cosine_ge_0968_exact(dot: i32, norm_a_div4: u16, norm_b_div4: u16) -> bool {
+    if dot <= 0 {
+        return false;
+    }
+    let d = dot as u64;
+    let lhs = 1024u64 * d * d;
+    let na = ((norm_a_div4 as u64) << 2) + 2;
+    let nb = ((norm_b_div4 as u64) << 2) + 2;
+    let rhs = 960u64 * na * nb;
+    lhs >= rhs
+}
+
+/// Test exact en entiers 64 bits : cos(A, B) <= -0.50 <=> dot < 0 et 4 * dot^2 >= nA * nB
+#[inline]
+pub const fn cosine_le_neg050_exact(dot: i32, norm_a_div4: u16, norm_b_div4: u16) -> bool {
+    if dot >= 0 {
+        return false;
+    }
+    let d = (-(dot as i64)) as u64;
+    let lhs = 4u64 * d * d;
+    let na = ((norm_a_div4 as u64) << 2) + 2;
+    let nb = ((norm_b_div4 as u64) << 2) + 2;
+    let rhs = na * nb;
+    lhs >= rhs
+}
+
+/// Lit en zéro-copie les nœuds d'un buffer KOG4.1-Turbo
+pub fn unpack_kog4_nodes(
+    buf: &[u8],
+) -> Result<(KogHeaderV4, LivingStateAnchorV4, Vec<Kog4NodeInput>), &'static str> {
+    if buf.len() < SECTOR_4K * 2 {
+        return Err("Buffer smaller than dual-sector 8 KiB superblock");
+    }
+    let sector_a: &[u8; SECTOR_4K] = buf[0..SECTOR_4K].try_into().unwrap();
+    let sector_b: &[u8; SECTOR_4K] = buf[SECTOR_4K..SECTOR_4K * 2].try_into().unwrap();
+    let (_, hdr, anchor) =
+        select_active_sector(sector_a, sector_b).ok_or("Invalid CRC32C in both 4 KiB sectors")?;
+
+    let count = hdr.node_count as usize;
+    let base_filter = hdr.off_hot_filter as usize;
+    let base_vec = anchor.off_hot_vec as usize;
+    let base_meta = (SECTOR_4K * 2) + anchor.off_sem_meta as usize;
+    let base_body = base_meta + count * size_of::<SemMeta16B>();
+    let base_l2 = hdr.off_footer_dir as usize;
+
+    let end_body = base_body
+        .checked_add(count * size_of::<GeomNodeBody48B>())
+        .ok_or("Body offset overflow")?;
+    if end_body > buf.len() {
+        return Err("Truncated KOG4 column payload");
+    }
+
+    // Reconstruit la correspondance index -> key_hash64 depuis les blocs L2 triés
+    let mut keys_by_idx = vec![0u64; count];
+    let num_blocks = count.div_ceil(64);
+    for b_idx in 0..num_blocks {
+        let pos = base_l2 + b_idx * size_of::<KeySeparatedL2Block>();
+        if pos + size_of::<KeySeparatedL2Block>() <= buf.len() {
+            let blk = unsafe {
+                core::ptr::read_unaligned(buf.as_ptr().add(pos) as *const KeySeparatedL2Block)
+            };
+            for slot in 0..64 {
+                let target = blk.targets[slot] as usize;
+                if blk.keys[slot] != u64::MAX && target < count {
+                    keys_by_idx[target] = blk.keys[slot];
+                }
+            }
+        }
+    }
+
+    let mut nodes = Vec::with_capacity(count);
+    for i in 0..count {
+        let filter = unsafe {
+            core::ptr::read_unaligned(
+                buf.as_ptr()
+                    .add(base_filter + i * size_of::<HotNodeFilter8B>())
+                    as *const HotNodeFilter8B,
+            )
+        };
+        let vec = unsafe {
+            core::ptr::read_unaligned(
+                buf.as_ptr().add(base_vec + i * size_of::<HotVec16D>()) as *const HotVec16D
+            )
+        };
+        let meta = unsafe {
+            core::ptr::read_unaligned(
+                buf.as_ptr().add(base_meta + i * size_of::<SemMeta16B>()) as *const SemMeta16B
+            )
+        };
+        let body = unsafe {
+            core::ptr::read_unaligned(
+                buf.as_ptr()
+                    .add(base_body + i * size_of::<GeomNodeBody48B>())
+                    as *const GeomNodeBody48B,
+            )
+        };
+        let kh = if keys_by_idx[i] != 0 {
+            keys_by_idx[i]
+        } else {
+            fnv1a_64(&body.content_hash)
+        };
+        nodes.push(Kog4NodeInput {
+            filter,
+            vec,
+            meta,
+            body,
+            key_hash64: kh,
+        });
+    }
+
+    Ok((hdr, anchor, nodes))
+}
+
+/// Analyse la résonance entre deux archives KOG4.1-Turbo en utilisant l'élagage binaire POPCNT 16D
+pub fn compute_resonance_report(left: &[Kog4NodeInput], right: &[Kog4NodeInput]) -> FusionReport {
+    let mut report = FusionReport {
+        left_nodes: left.len(),
+        right_nodes: right.len(),
+        total_pairs: left.len() * right.len(),
+        ..Default::default()
+    };
+
+    for a in left {
+        for b in right {
+            let hamming = (a.filter.sign_bits16 ^ b.filter.sign_bits16).count_ones();
+            // Élagage matériel POPCNT : garde uniquement les paires très proches (<= 4)
+            // ou fortement opposées (>= 12, candidats Dialectic)
+            if hamming > 4 && hamming < 12 {
+                report.pruned_by_popcnt += 1;
+                continue;
+            }
+
+            let dot = a.vec.dot(&b.vec);
+            let na = a.meta.norm_sq_div4;
+            let nb = b.meta.norm_sq_div4;
+
+            if cosine_ge_0968_exact(dot, na, nb) {
+                report.overlays += 1;
+                report.matches.push(ResonanceMatch {
+                    left_node_id: a.body.node_id,
+                    right_node_id: b.body.node_id,
+                    op: FusionOp::Overlay,
+                    dot_product: dot,
+                });
+            } else if cosine_ge_075_exact(dot, na, nb) {
+                report.bridges += 1;
+                report.matches.push(ResonanceMatch {
+                    left_node_id: a.body.node_id,
+                    right_node_id: b.body.node_id,
+                    op: FusionOp::Bridge,
+                    dot_product: dot,
+                });
+            } else if cosine_le_neg050_exact(dot, na, nb) {
+                report.dialectics += 1;
+                report.matches.push(ResonanceMatch {
+                    left_node_id: a.body.node_id,
+                    right_node_id: b.body.node_id,
+                    op: FusionOp::Dialectic,
+                    dot_product: dot,
+                });
+            }
+        }
+    }
+
+    report
+}
+
+/// Fusionne deux conteneurs KOG4.1-Turbo :
+/// - Déduplique les nœuds ayant le même content_hash
+/// - Assigne les nœuds de l'archive droite sur le Layer 4D suivant (layer_mask = 1 << 1)
+/// - Tisse les arêtes Overlay / Bridge / Dialectic et synthétise des nœuds dialectiques (niveau 7 Ombre/Synthèse)
+pub fn merge_kog4_containers(
+    buf_a: &[u8],
+    buf_b: &[u8],
+    now_epoch: u64,
+) -> Result<(Vec<u8>, FusionReport), &'static str> {
+    let (hdr_a, anchor_a, nodes_a) = unpack_kog4_nodes(buf_a)?;
+    let (hdr_b, _anchor_b, nodes_b) = unpack_kog4_nodes(buf_b)?;
+
+    let report = compute_resonance_report(&nodes_a, &nodes_b);
+
+    let mut merged: Vec<Kog4NodeInput> =
+        Vec::with_capacity(nodes_a.len() + nodes_b.len() + report.dialectics);
+    let mut next_id: u64 = 1;
+
+    for mut n in nodes_a {
+        n.body.node_id = next_id;
+        next_id += 1;
+        merged.push(n);
+    }
+
+    for mut n in nodes_b {
+        // Déduplication cryptographique par content_hash
+        if merged
+            .iter()
+            .any(|existing| existing.body.content_hash == n.body.content_hash)
+        {
+            continue;
+        }
+        // Place les nœuds fusionnés sur le Calque 4D #1 (tout en préservant les bits existants)
+        n.filter.layer_mask |= 1 << 1;
+        n.body.node_id = next_id;
+        next_id += 1;
+        merged.push(n);
+    }
+
+    // Pour chaque tension dialectique (cos <= -0.50), engendre un nœud de synthèse niveau 7 (Ombre/Taiji)
+    for m in &report.matches {
+        if m.op == FusionOp::Dialectic {
+            let mut syn_hash = [0u8; 16];
+            syn_hash[0..8].copy_from_slice(&m.left_node_id.to_le_bytes());
+            syn_hash[8..16].copy_from_slice(&m.right_node_id.to_le_bytes());
+            let kh = fnv1a_64(&syn_hash);
+            let syn_vec = HotVec16D::default();
+
+            merged.push(Kog4NodeInput {
+                filter: HotNodeFilter8B::pack(
+                    0b11,
+                    7,
+                    TaoPolarity::OmbreYin,
+                    1,
+                    CoverageState::Nuanced,
+                    PhaseState::InTension,
+                    &syn_vec.vec_16d,
+                ),
+                vec: syn_vec,
+                meta: SemMeta16B {
+                    confidence_u8: 160,
+                    activation_u8: 210,
+                    light_u8: 48,
+                    scale_q4_4: 16,
+                    ..Default::default()
+                },
+                body: GeomNodeBody48B {
+                    node_id: next_id,
+                    parent_id: m.left_node_id,
+                    content_hash: syn_hash,
+                    geom_dim: 4, // Branche temporelle / dialectique 4D
+                    modal_mask: 0b0001,
+                    governance_zone: 1, // ReviewEd25519
+                    ..Default::default()
+                },
+                key_hash64: kh,
+            });
+            next_id += 1;
+        }
+    }
+
+    let total_edges = hdr_a.edge_count + hdr_b.edge_count + (report.matches.len() as u32);
+    let new_gen = hdr_a.generation.max(hdr_b.generation) + 1;
+    let out = encode_kog4(
+        anchor_a.immutable_seed,
+        now_epoch,
+        new_gen,
+        total_edges,
+        &mut merged,
+    );
+    Ok((out, report))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
