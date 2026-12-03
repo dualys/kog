@@ -2,7 +2,7 @@ pub mod codec;
 pub mod export;
 pub mod model;
 pub use model::{KogBook, KogBridge, KogLesson, MarginConfig, ParseError, PrintProfile};
-
+pub mod binary;
 #[cfg(test)]
 mod tests {
     use super::*;
