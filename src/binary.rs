@@ -67,14 +67,14 @@ pub struct KogHeaderV4 {
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct LivingStateAnchorV4 {
-    pub immutable_seed: [u8; 32],   // 0..32  Empreinte BLAKE3 intouchable de la graine
-    pub now_epoch: u64,             // 32..40 Frontière présent narratif (passé vs futur)
-    pub off_hot_vec: u64,           // 40..48 Offset HotVec16D[] (aligné sur 8 B)
-    pub sap_pool_u32: u32,          // 48..52 Réserve d'énergie photosynthétique
-    pub pending_proposals: u32,     // 52..56 Propositions en attente de validation
-    pub off_sem_meta: u32,          // 56..60 Décalage relatif vers SemMeta16B[]
-    pub drift_u16: u16,             // 60..62 Dérive sémantique par rapport à la graine
-    pub vitality_u16: u16,          // 62..64 Vitalité globale
+    pub immutable_seed: [u8; 32], // 0..32  Empreinte BLAKE3 intouchable de la graine
+    pub now_epoch: u64,           // 32..40 Frontière présent narratif (passé vs futur)
+    pub off_hot_vec: u64,         // 40..48 Offset HotVec16D[] (aligné sur 8 B)
+    pub sap_pool_u32: u32,        // 48..52 Réserve d'énergie photosynthétique
+    pub pending_proposals: u32,   // 52..56 Propositions en attente de validation
+    pub off_sem_meta: u32,        // 56..60 Décalage relatif vers SemMeta16B[]
+    pub drift_u16: u16,           // 60..62 Dérive sémantique par rapport à la graine
+    pub vitality_u16: u16,        // 62..64 Vitalité globale
 }
 
 /// Colonne ultra-chaude de filtrage (8 octets = 8 nœuds par ligne de cache 64 B)
@@ -275,6 +275,137 @@ pub const fn cosine_ge_075_exact(dot: i32, norm_a_div4: u16, norm_b_div4: u16) -
     let rhs = 9u64 * na * nb;
     lhs >= rhs
 }
+/// Entrée de la table Radix-256 (8 octets, alignée 4 B)
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RadixBucket8B {
+    pub start_block: u32, // Index du premier bloc KeySeparatedL2Block
+    pub entry_count: u32, // Nombre total de clés dans ce seau (0..=255)
+}
+
+/// Table de routage O(1) sur l'octet de poids fort de key_hash64 (2 048 octets = 32 lignes de cache)
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Radix256Table {
+    pub buckets: [RadixBucket8B; 256],
+}
+
+impl Default for Radix256Table {
+    fn default() -> Self {
+        Self {
+            buckets: [RadixBucket8B::default(); 256],
+        }
+    }
+}
+
+impl Radix256Table {
+    #[inline]
+    pub const fn bucket_for(&self, key_hash64: u64) -> RadixBucket8B {
+        let prefix = (key_hash64 >> 56) as usize;
+        self.buckets[prefix]
+    }
+}
+
+/// CRC32C (Castagnoli) 100 % `#![no_std]` sans table statique lourde
+#[inline]
+pub const fn crc32c_compute(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    let mut i = 0;
+    while i < data.len() {
+        crc ^= data[i] as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0x82F6_3B78;
+            } else {
+                crc >>= 1;
+            }
+            bit += 1;
+        }
+        i += 1;
+    }
+    !crc
+}
+
+impl KogHeaderV4 {
+    pub fn new(node_count: u32, edge_count: u32, generation: u64) -> Self {
+        let mut hdr = Self {
+            magic: KOG4_MAGIC,
+            version: KOG4_VERSION,
+            flags: 0b0000_1111, // LE + Tao + DualSector4K + Bao
+            tao_polarity: 2,    // Taiji unifié
+            max_depth: MAX_DEPTH_LEVELS,
+            layers_count: 1,
+            crc32c: 0,
+            peak_ram_kib: ((node_count as u64 * 88) / 1024 + 64) as u32,
+            max_ops_per_frame: 65_536,
+            l0_fallback_ram_kib: 32,
+            simd_req_flags: 0,
+            stack_budget_bytes: 4096,
+            generation,
+            node_count,
+            edge_count,
+            off_hot_filter: (SECTOR_4K * 2) as u64,
+            off_footer_dir: 0,
+        };
+        hdr.crc32c = hdr.compute_crc();
+        hdr
+    }
+
+    pub fn compute_crc(&self) -> u32 {
+        let mut copy = *self;
+        copy.crc32c = 0;
+        // Safety: KogHeaderV4 est #[repr(C)] POD de 64 octets sans padding.
+        let bytes = unsafe {
+            core::slice::from_raw_parts((&copy as *const Self) as *const u8, size_of::<Self>())
+        };
+        crc32c_compute(bytes)
+    }
+
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        self.magic == KOG4_MAGIC
+            && self.version == KOG4_VERSION
+            && self.max_depth == MAX_DEPTH_LEVELS
+            && self.crc32c == self.compute_crc()
+    }
+}
+
+/// Sélectionne le secteur valide le plus récent parmi Slot A (0..4096) et Slot B (4096..8192)
+pub fn select_active_sector(
+    sector_a: &[u8; SECTOR_4K],
+    sector_b: &[u8; SECTOR_4K],
+) -> Option<(u8, KogHeaderV4, LivingStateAnchorV4)> {
+    let parse_slot = |buf: &[u8; SECTOR_4K]| -> Option<(KogHeaderV4, LivingStateAnchorV4)> {
+        // Safety: préfixe 8 KiB aligné sur page 4 KiB
+        let hdr = unsafe { core::ptr::read_unaligned(buf.as_ptr() as *const KogHeaderV4) };
+        if !hdr.is_valid() {
+            return None;
+        }
+        let anchor = unsafe {
+            core::ptr::read_unaligned(buf.as_ptr().add(64) as *const LivingStateAnchorV4)
+        };
+        Some((hdr, anchor))
+    };
+
+    match (parse_slot(sector_a), parse_slot(sector_b)) {
+        (Some((ha, aa)), Some((hb, ab))) => {
+            if hb.generation > ha.generation {
+                Some((1, hb, ab))
+            } else {
+                Some((0, ha, aa))
+            }
+        }
+        (Some((ha, aa)), None) => Some((0, ha, aa)),
+        (None, Some((hb, ab))) => Some((1, hb, ab)),
+        (None, None) => None,
+    }
+}
+
+const _: () = {
+    assert!(size_of::<RadixBucket8B>() == 8);
+    assert!(size_of::<Radix256Table>() == 2048);
+};
 
 /// Vérifications statiques d'alignement et de taille zéro-padding à la compilation
 const _: () = {
