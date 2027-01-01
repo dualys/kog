@@ -2,9 +2,11 @@
 name = "kog"
 version = "0.1.3"
 edition = "2024"
-description = "Kōgnitara local cognitive dashboard and knowledge format" 
+description = "KOG3 section container: typed, checksummed, zero-copy binary files"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/dualys/kog"
 
 [dependencies]
+blake3 = "1.8"
+chacha20poly1305 = "0.11"
 clap = "4.6.10"
