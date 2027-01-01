@@ -201,10 +201,13 @@ bound, and the output must end at exactly the logical length.
 - **The dictionary is empty in a container.** DICT and XOR decode only with a dictionary given to
   `kpack::decode`. The encoder emits LIT, RLE and DELTA only. It finds runs of 16 bytes or more
   (RLE), and matches of 8 bytes or more (DELTA) through a 4-byte hash.
-- **Use in a container.** `ContainerBuilder::set_compression(true)` stores each plaintext
-  payload as a recipe. The directory flag bit 0 marks it, and the integrity tree, parity and
-  encryption cover the recipe bytes. `Section::contents` decrypts, then decodes. No key is needed
-  for an unencrypted recipe.
+- **Use in a container.** `ContainerBuilder::set_compression(true)` stores a plaintext payload as
+  a recipe only when the payload is at most `MAX_OUTPUT` bytes, the recipe is smaller than the
+  payload, and the recipe decodes back to the input before it is written **(decided)**. Otherwise
+  the payload is stored raw. The directory flag bit 0 marks a recipe, and the integrity tree,
+  parity and encryption cover the recipe bytes. `Section::contents` decrypts, then decodes. No key
+  is needed for an unencrypted recipe. The encoder's match table has a fixed size (2^18 slots), so
+  its memory does not grow with the input.
 - Node `recipe_idx` fields are still not resolved. Recipes apply to payloads only.
 
 ## Change-log merge

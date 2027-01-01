@@ -20,7 +20,6 @@
 //! The encoder emits LIT, RLE and DELTA. It uses no dictionary, so DICT and XOR only appear in
 //! recipes built by hand, with a dictionary supplied to `decode`.
 
-use std::collections::HashMap;
 use std::fmt;
 
 const OP_LIT: u8 = 0x00;
@@ -83,12 +82,24 @@ impl fmt::Display for KpackError {
 impl std::error::Error for KpackError {}
 
 /// Encodes `data` as a recipe with LIT, RLE and DELTA opcodes.
+/// Bits of the match table. The table has a fixed size, so encoder memory does not grow with the
+/// input.
+const TABLE_BITS: u32 = 18;
+const EMPTY_SLOT: u32 = u32::MAX;
+
+fn table_slot(key: [u8; 4]) -> usize {
+    (u32::from_le_bytes(key).wrapping_mul(0x9E37_79B1) >> (32 - TABLE_BITS)) as usize
+}
+
+/// Encodes `data` as a recipe with LIT, RLE and DELTA opcodes. `data` must hold at most
+/// `MAX_OUTPUT` bytes, so every length fits in a `u32`. The container checks this before calling.
 pub fn encode(data: &[u8]) -> Vec<u8> {
+    debug_assert!(data.len() <= MAX_OUTPUT);
     let mut out = Vec::with_capacity(data.len() / 2 + 16);
     out.extend_from_slice(&(data.len() as u64).to_le_bytes());
 
     let mut literal_start = 0usize;
-    let mut last_seen: HashMap<[u8; 4], usize> = HashMap::new();
+    let mut last_seen = vec![EMPTY_SLOT; 1 << TABLE_BITS];
     let mut i = 0usize;
     while i < data.len() {
         let run = run_length(data, i);
@@ -103,7 +114,10 @@ pub fn encode(data: &[u8]) -> Vec<u8> {
         }
         if i + 4 <= data.len() {
             let key: [u8; 4] = data[i..i + 4].try_into().expect("four bytes");
-            if let Some(&candidate) = last_seen.get(&key) {
+            let slot = table_slot(key);
+            let candidate = last_seen[slot];
+            if candidate != EMPTY_SLOT {
+                let candidate = candidate as usize;
                 let len = common_prefix(&data[candidate..], &data[i..]);
                 if len >= MIN_MATCH {
                     flush_literal(&mut out, &data[literal_start..i]);
@@ -112,7 +126,8 @@ pub fn encode(data: &[u8]) -> Vec<u8> {
                     out.extend_from_slice(&(len as u32).to_le_bytes());
                     for j in i..i + len {
                         if j + 4 <= data.len() {
-                            last_seen.insert(data[j..j + 4].try_into().expect("four bytes"), j);
+                            let key: [u8; 4] = data[j..j + 4].try_into().expect("four bytes");
+                            last_seen[table_slot(key)] = j as u32;
                         }
                     }
                     i += len;
@@ -120,7 +135,7 @@ pub fn encode(data: &[u8]) -> Vec<u8> {
                     continue;
                 }
             }
-            last_seen.insert(key, i);
+            last_seen[slot] = i as u32;
         }
         i += 1;
     }

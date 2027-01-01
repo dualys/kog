@@ -532,7 +532,10 @@ impl ContainerBuilder {
                     });
                 }
                 let (plain, compressed) = if self.compress && !s.compressed {
-                    (kpack::encode(&s.data), true)
+                    match compress_payload(&s.data)? {
+                        Some(recipe) => (recipe, true),
+                        None => (s.data.clone(), false),
+                    }
                 } else {
                     (s.data.clone(), s.compressed)
                 };
@@ -712,6 +715,27 @@ impl ContainerBuilder {
         Container::open(&out)?;
         Ok(out)
     }
+}
+
+/// KPACK recipe of `data`, or `None` when the payload is too large to recipe or does not shrink.
+/// The recipe is decoded again before it is returned, so a write never stores a payload that
+/// cannot be read back.
+fn compress_payload(data: &[u8]) -> Result<Option<Vec<u8>>, ContainerError> {
+    if data.len() > kpack::MAX_OUTPUT {
+        return Ok(None);
+    }
+    let recipe = kpack::encode(data);
+    if recipe.len() >= data.len() {
+        return Ok(None);
+    }
+    let back =
+        kpack::decode(&recipe, &[]).map_err(|e| ContainerError::InvalidRecipe(e.to_string()))?;
+    if back != data {
+        return Err(ContainerError::InvalidRecipe(
+            "recipe does not decode to its input".to_string(),
+        ));
+    }
+    Ok(Some(recipe))
 }
 
 fn push<T>(items: &mut Vec<T>, item: T) -> u32 {
@@ -1788,6 +1812,27 @@ mod tests {
         let section = copied.get("r.txt").unwrap();
         assert!(section.is_compressed());
         assert_eq!(section.contents(None).unwrap(), plain);
+    }
+
+    #[test]
+    fn incompressible_payloads_are_stored_raw() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let noise: Vec<u8> = (0..4096)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        let mut b = ContainerBuilder::new();
+        b.set_compression(true)
+            .add("noise.bin", MediaKind::Data, codec::RAW, noise.clone());
+        let bytes = b.build().unwrap();
+        let c = Container::parse(&bytes).unwrap();
+        let s = c.get("noise.bin").unwrap();
+        assert!(!s.is_compressed());
+        assert_eq!(s.contents(None).unwrap(), noise);
     }
 
     #[test]
