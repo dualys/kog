@@ -414,9 +414,10 @@ impl ContainerBuilder {
         let has_forms = !self.form_slots.is_empty();
         let n = self.sections.len();
         let parities: Vec<Vec<u8>> = if self.erasure {
+            let align = 1usize << self.group_log2;
             self.sections
                 .iter()
-                .map(|s| erasure::encode(&s.data))
+                .map(|s| erasure::encode(&s.data, align))
                 .collect()
         } else {
             Vec::new()
@@ -841,6 +842,15 @@ impl<'a> Container<'a> {
                     reason: "outboard size does not match payload",
                 });
             }
+            if let Some(entry) = parity_entry {
+                let expected = 2 * erasure::shard_len(payload.len, 1 << group_log2);
+                if entry.len != expected {
+                    return Err(ContainerError::InvalidSection {
+                        index: parity_idx,
+                        reason: "parity size does not match payload",
+                    });
+                }
+            }
 
             let name_end = name_off
                 .checked_add(name_len)
@@ -959,7 +969,7 @@ impl<'a> Container<'a> {
             if !integrity::verify(s.data, s.outboard, &s.root, self.group_log2) {
                 return Err(ContainerError::PayloadHash { index });
             }
-            if self.erasure && erasure::encode(s.data) != s.parity {
+            if self.erasure && erasure::encode(s.data, self.group_size()) != s.parity {
                 return Err(ContainerError::InvalidSection {
                     index: s.parity_index,
                     reason: "parity does not match payload",
@@ -1311,9 +1321,10 @@ mod tests {
         let bytes = b.build().unwrap();
         let c = Container::parse(&bytes).unwrap();
         let section = c.get("blob.bin").unwrap();
-        assert_eq!(section.parity, erasure::encode(&data).as_slice());
+        let align = c.group_size();
+        assert_eq!(section.parity, erasure::encode(&data, align).as_slice());
 
-        let len = erasure::shard_len(data.len());
+        let len = erasure::shard_len(data.len(), align);
         let mut padded = data.clone();
         padded.resize(erasure::DATA_SHARDS * len, 0);
         let mut shards: Vec<Option<Vec<u8>>> =

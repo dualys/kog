@@ -105,9 +105,11 @@ fn generator() -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// Length of each shard for a payload of `len` bytes.
-pub fn shard_len(len: usize) -> usize {
-    len.div_ceil(DATA_SHARDS)
+/// Length of each shard for a payload of `len` bytes, when every shard is a multiple of `align`
+/// bytes. Each integrity group then lies inside a single shard. `align` must be at least 1.
+pub fn shard_len(len: usize, align: usize) -> usize {
+    let stripe = DATA_SHARDS * align;
+    align * len.div_ceil(stripe)
 }
 
 fn split(data: &[u8], len: usize) -> Vec<Vec<u8>> {
@@ -122,10 +124,10 @@ fn split(data: &[u8], len: usize) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// Parity shards of `data`: `PARITY_SHARDS` shards of `shard_len(data.len())` bytes each,
+/// Parity shards of `data`: `PARITY_SHARDS` shards of `shard_len(data.len(), align)` bytes each,
 /// concatenated.
-pub fn encode(data: &[u8]) -> Vec<u8> {
-    let len = shard_len(data.len());
+pub fn encode(data: &[u8], align: usize) -> Vec<u8> {
+    let len = shard_len(data.len(), align);
     let shards = split(data, len);
     let g = generator();
     let mut parity = vec![0u8; PARITY_SHARDS * len];
@@ -241,10 +243,10 @@ mod tests {
             .collect()
     }
 
-    fn all_shards(data: &[u8]) -> Vec<Vec<u8>> {
-        let len = shard_len(data.len());
+    fn all_shards(data: &[u8], align: usize) -> Vec<Vec<u8>> {
+        let len = shard_len(data.len(), align);
         let mut shards = split(data, len);
-        let parity = encode(data);
+        let parity = encode(data, align);
         shards.push(parity[..len].to_vec());
         shards.push(parity[len..].to_vec());
         shards
@@ -264,22 +266,24 @@ mod tests {
 
     #[test]
     fn recovers_any_one_or_two_lost_shards() {
-        for len in [0usize, 1, 5, 6, 7, 100, 1000] {
-            let data = pseudo_random(len, len as u64 + 3);
-            let original = all_shards(&data);
-            for a in 0..TOTAL_SHARDS {
-                for b in a..TOTAL_SHARDS {
-                    let mut shards: Vec<Option<Vec<u8>>> =
-                        original.iter().cloned().map(Some).collect();
-                    shards[a] = None;
-                    shards[b] = None;
-                    reconstruct(&mut shards).unwrap();
-                    for (i, shard) in shards.iter().enumerate() {
-                        assert_eq!(
-                            shard.as_deref(),
-                            Some(original[i].as_slice()),
-                            "len {len} lost {a},{b}"
-                        );
+        for align in [1usize, 16] {
+            for len in [0usize, 1, 5, 6, 7, 100, 1000] {
+                let data = pseudo_random(len, len as u64 + 3);
+                let original = all_shards(&data, align);
+                for a in 0..TOTAL_SHARDS {
+                    for b in a..TOTAL_SHARDS {
+                        let mut shards: Vec<Option<Vec<u8>>> =
+                            original.iter().cloned().map(Some).collect();
+                        shards[a] = None;
+                        shards[b] = None;
+                        reconstruct(&mut shards).unwrap();
+                        for (i, shard) in shards.iter().enumerate() {
+                            assert_eq!(
+                                shard.as_deref(),
+                                Some(original[i].as_slice()),
+                                "len {len} align {align} lost {a},{b}"
+                            );
+                        }
                     }
                 }
             }
@@ -287,8 +291,17 @@ mod tests {
     }
 
     #[test]
+    fn shards_are_multiples_of_the_alignment() {
+        assert_eq!(shard_len(0, 16), 0);
+        assert_eq!(shard_len(1, 16), 16);
+        assert_eq!(shard_len(96, 16), 16);
+        assert_eq!(shard_len(97, 16), 32);
+        assert_eq!(shard_len(1000, 1), 167);
+    }
+
+    #[test]
     fn three_lost_shards_cannot_be_recovered() {
-        let original = all_shards(&pseudo_random(300, 1));
+        let original = all_shards(&pseudo_random(300, 1), 1);
         let mut shards: Vec<Option<Vec<u8>>> = original.into_iter().map(Some).collect();
         shards[0] = None;
         shards[3] = None;

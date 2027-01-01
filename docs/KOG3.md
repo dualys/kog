@@ -127,19 +127,26 @@ no widths or offsets; this layout is decided.**
 ## Erasure coding
 
 `erasure.rs` implements a systematic Reed-Solomon code over GF(2^8), with field polynomial
-`0x11D`. Each payload is one stripe: 6 data shards of `ceil(len / 6)` bytes (zero-padded) and 2
-parity shards. Any 2 of the 8 shards can be lost and recovered. The generator is a Vandermonde
-matrix multiplied by the inverse of its top 6 rows, so data shards are stored unchanged **(decided)**.
+`0x11D`. Each payload is one stripe of 6 data shards and 2 parity shards. Any 2 of the 8 shards can
+be lost and recovered. The generator is a Vandermonde matrix multiplied by the inverse of its top
+6 rows, so data shards are stored unchanged **(decided)**.
 
+- **Shard size is aligned to the integrity group.** Each shard is `G · ceil(len / (6G))` bytes,
+  where `G` is the group size. Every group therefore lies inside exactly one shard, and a damaged
+  group identifies its shard **(decided)**. The payload itself is stored unpadded; the zero padding
+  exists only in the shards.
 - Erasure coding is off by default. The builder enables it with `set_erasure(true)`. The header
   then holds `rs_k_d = 0x62`, and each payload gets a `SECTION_PARITY` section of
-  `2 · ceil(len / 6)` bytes. The footer's parity index points to it **(decided)**.
-- `Container::parse` recomputes the parity and rejects a section that differs from it.
+  `2 · shard_len` bytes. The footer's parity index points to it **(decided)**. A payload shorter
+  than one stripe still carries `2G` bytes of parity.
+- `Container::parse` recomputes the parity and rejects a section that differs from it, and
+  `open` checks the parity size.
 - Reed-Solomon repairs lost shards. It does not authenticate data, so integrity stays with the
-  BLAKE3 tree. `erasure::reconstruct` is the library call. `repair` (in `src/repair.rs`) uses it
-  on damaged payloads: it tries erasing one shard, then two, and accepts a candidate only if its
+  BLAKE3 tree. `repair` (in `src/repair.rs`) tries first the shards that contain a group failing
+  its check, then every pattern of one or two erased shards. It accepts a candidate only if its
   BLAKE3 hash equals the stored root. Damage to three or more shards is reported, and no file is
-  written. `kog repair` exposes this.
+  written. `kog repair` exposes this. Damaged parity or outboards are regenerated from the
+  recovered payload.
 
 ## Change-log merge
 
@@ -200,11 +207,8 @@ until they exist.
 
 These ideas follow from the current code. None of them changes the format yet.
 
-- **Align erasure shards with integrity groups.** Shards are `ceil(len / 6)` bytes, so a bad
-  group does not map to one shard. If shard size is a multiple of the group size, each group lies
-  in exactly one shard. A group that fails its BLAKE3 check then marks its shard as erased, and
-  `erasure::reconstruct` repairs the file, checked against the root. This turns Reed-Solomon
-  into automatic repair on read.
+- **Shard-aligned repair.** Done: shards are multiples of the group size, so a damaged group
+  identifies its shard, and `repair` tries those shards first.
 - **Stable node identity for merging.** Nodes are addressed by position (`vector_idx`,
   `target_idx`), so two files cannot merge node tables. Keying nodes by `node_id` and remapping
   indices on merge would extend `crdt.rs` to nodes and vectors.

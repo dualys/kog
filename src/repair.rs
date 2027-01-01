@@ -91,11 +91,15 @@ pub fn repair(buf: &[u8]) -> Result<(Vec<u8>, RepairReport), RepairError> {
     Ok((builder.build()?, report))
 }
 
-/// Recovers the payload of a damaged section, or returns `None` if no erasure pattern of one or
-/// two shards yields data whose BLAKE3 hash matches the root.
+/// Recovers the payload of a damaged section, or returns `None` if no erasure pattern yields data
+/// whose BLAKE3 hash matches the root.
+///
+/// Shards are multiples of the integrity group size, so a group that fails its check lies in a
+/// known shard. Those shards are tried first. If that does not verify, every pattern of one or
+/// two erased shards is tried. That also covers damage to the outboard or to parity.
 fn recover(section: &Section<'_>) -> Option<Vec<u8>> {
     let len = section.data.len();
-    let shard = erasure::shard_len(len);
+    let shard = erasure::shard_len(len, section.group_size());
     if section.parity.len() != PARITY_SHARDS * shard {
         return None;
     }
@@ -113,26 +117,53 @@ fn recover(section: &Section<'_>) -> Option<Vec<u8>> {
         (0..PARITY_SHARDS).map(|p| Some(section.parity[p * shard..(p + 1) * shard].to_vec())),
     );
 
+    let suspects = damaged_shards(section, shard);
+    if (1..=PARITY_SHARDS).contains(&suspects.len())
+        && let Some(data) = try_erasure(&shards, &suspects, len, &section.root)
+    {
+        return Some(data);
+    }
+
     let single = (0..TOTAL_SHARDS).map(|a| vec![a]);
     let pairs = (0..TOTAL_SHARDS).flat_map(|a| ((a + 1)..TOTAL_SHARDS).map(move |b| vec![a, b]));
-    for erased in single.chain(pairs) {
-        let mut trial = shards.clone();
-        for &i in &erased {
-            trial[i] = None;
-        }
-        if erasure::reconstruct(&mut trial).is_err() {
-            continue;
-        }
-        let mut data = Vec::with_capacity(DATA_SHARDS * shard);
-        for shard_bytes in trial.iter().take(DATA_SHARDS) {
-            data.extend_from_slice(shard_bytes.as_deref()?);
-        }
-        data.truncate(len);
-        if blake3::hash(&data).as_bytes() == &section.root {
-            return Some(data);
+    single
+        .chain(pairs)
+        .find_map(|erased| try_erasure(&shards, &erased, len, &section.root))
+}
+
+/// Data shards that contain a group failing its integrity check.
+fn damaged_shards(section: &Section<'_>, shard: usize) -> Vec<usize> {
+    let group = section.group_size();
+    let mut out = Vec::new();
+    for (index, bytes) in section.data.chunks(group).enumerate() {
+        if !section.verify_group(index, bytes) {
+            let j = index * group / shard;
+            if !out.contains(&j) {
+                out.push(j);
+            }
         }
     }
-    None
+    out
+}
+
+/// Reconstructs the erased shards and returns the payload if it matches `root`.
+fn try_erasure(
+    shards: &[Option<Vec<u8>>],
+    erased: &[usize],
+    len: usize,
+    root: &[u8; 32],
+) -> Option<Vec<u8>> {
+    let mut trial = shards.to_vec();
+    for &i in erased {
+        trial[i] = None;
+    }
+    erasure::reconstruct(&mut trial).ok()?;
+    let mut data = Vec::with_capacity(len);
+    for shard_bytes in trial.iter().take(DATA_SHARDS) {
+        data.extend_from_slice(shard_bytes.as_deref()?);
+    }
+    data.truncate(len);
+    (blake3::hash(&data).as_bytes() == root).then_some(data)
 }
 
 #[cfg(test)]
@@ -141,16 +172,29 @@ mod tests {
     use crate::container::{MediaKind, codec};
 
     fn sample(erasure: bool) -> (Vec<u8>, Vec<u8>) {
-        let data: Vec<u8> = (0..2000).map(|i| (i * 13 % 251) as u8).collect();
+        // 1 KiB groups and 12 KiB of data: each of the six data shards holds two groups.
+        let data: Vec<u8> = (0..12288).map(|i| (i * 13 % 251) as u8).collect();
         let mut b = ContainerBuilder::new();
-        b.set_erasure(erasure)
-            .add("blob.bin", MediaKind::Data, codec::RAW, data.clone());
+        b.set_group_log2(10).set_erasure(erasure).add(
+            "blob.bin",
+            MediaKind::Data,
+            codec::RAW,
+            data.clone(),
+        );
         (b.build().unwrap(), data)
     }
 
+    fn shard_of(data: &[u8]) -> usize {
+        erasure::shard_len(data.len(), 1024)
+    }
+
+    fn section_offset(bytes: &[u8], entry: usize) -> usize {
+        // Directory entries are 32 bytes each, starting at byte 64. The offset field is at +8.
+        crate::records::rd_u64(bytes, 64 + entry * 32 + 8) as usize
+    }
+
     fn payload_offset(bytes: &[u8]) -> usize {
-        // Directory entry 0 is the payload; its offset field starts at 64 + 8.
-        crate::records::rd_u64(bytes, 64 + 8) as usize
+        section_offset(bytes, 0)
     }
 
     #[test]
@@ -172,7 +216,7 @@ mod tests {
     #[test]
     fn repairs_damage_confined_to_two_shards() {
         let (bytes, data) = sample(true);
-        let shard = erasure::shard_len(data.len());
+        let shard = shard_of(&data);
         let mut bad = bytes.clone();
         let at = payload_offset(&bytes);
         bad[at + 3] ^= 0x55; // shard 0
@@ -186,9 +230,55 @@ mod tests {
     }
 
     #[test]
+    fn damage_to_one_group_is_repaired_from_its_shard() {
+        let (bytes, data) = sample(true);
+        let mut bad = bytes.clone();
+        // Each shard holds two 1 KiB groups, so group 5 lies in shard 2 (bytes 4096..6144).
+        bad[payload_offset(&bytes) + 5 * 1024 + 7] ^= 0xFF;
+        let open = Container::open(&bad).unwrap();
+        assert_eq!(
+            damaged_shards(open.get("blob.bin").unwrap(), shard_of(&data)),
+            vec![2]
+        );
+        let (out, report) = repair(&bad).unwrap();
+        assert_eq!(report.repaired, vec!["blob.bin".to_string()]);
+        assert_eq!(
+            Container::parse(&out)
+                .unwrap()
+                .get("blob.bin")
+                .unwrap()
+                .data,
+            data.as_slice()
+        );
+    }
+
+    #[test]
+    fn regenerates_damaged_parity_while_keeping_data() {
+        let (bytes, data) = sample(true);
+        let mut bad = bytes.clone();
+        bad[section_offset(&bytes, 2) + 5] ^= 0x40; // parity of payload 0
+        let (out, report) = repair(&bad).unwrap();
+        assert_eq!(report.intact, 1);
+        assert!(report.repaired.is_empty());
+        let c = Container::parse(&out).unwrap();
+        assert_eq!(c.get("blob.bin").unwrap().data, data.as_slice());
+    }
+
+    #[test]
+    fn rebuilds_a_damaged_outboard() {
+        let (bytes, data) = sample(true);
+        let mut bad = bytes.clone();
+        bad[section_offset(&bytes, 1) + 9] ^= 0x01; // outboard of payload 0
+        let (out, report) = repair(&bad).unwrap();
+        assert_eq!(report.repaired, vec!["blob.bin".to_string()]);
+        let c = Container::parse(&out).unwrap();
+        assert_eq!(c.get("blob.bin").unwrap().data, data.as_slice());
+    }
+
+    #[test]
     fn refuses_to_write_when_damage_exceeds_parity() {
         let (bytes, data) = sample(true);
-        let shard = erasure::shard_len(data.len());
+        let shard = shard_of(&data);
         let mut bad = bytes.clone();
         let at = payload_offset(&bytes);
         for s in [0usize, 2, 4] {
