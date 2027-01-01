@@ -38,7 +38,7 @@ The record count of each fixed table is `region_length / record_size`.
 | 8 | 1 | `hash_algo` | `0` = BLAKE3. Other values → `Unsupported` |
 | 9 | 1 | `aead_algo` | `0` (not implemented yet). Other values → `Unsupported` |
 | 10 | 1 | `chunk` | Integrity group size as log2 of bytes, `10..=24`. Default `14` (16 KiB). Other values → `InvalidGroupSize` |
-| 11 | 1 | `rs_k_d` | `0` (not implemented yet). Other values → `Unsupported` |
+| 11 | 1 | `rs_k_d` | `0` = no erasure coding, `0x62` = Reed-Solomon 6 data + 2 parity. Other values → `Unsupported` |
 | 12 | 4 | `header_crc` | CRC-32C over the header with these bytes zeroed |
 | 16 | 48 | six `u64` offsets | `off_section_dir`, `off_recipes`, `off_nodes`, `off_vectors`, `off_layers_forms`, `off_footer` |
 
@@ -56,6 +56,8 @@ given **(decided)**.
 | 16 | 8 | `byte_len` |
 | 24 | 8 | `elem_count` |
 
+| 5 | `SECTION_PARITY` | 0 | Reed-Solomon parity of one payload: 2 shards, concatenated. Present when `rs_k_d = 0x62` **(decided)** |
+
 Section IDs:
 
 | ID | Name | `elem_size` | Content |
@@ -65,15 +67,16 @@ Section IDs:
 | 3 | `SECTION_FORM_SLOTS` | 32 | `FormSlotRecord`s **(decided)** |
 | 4 | `SECTION_OUTBOARD` | 64 | Integrity tree of one payload, one section per payload **(decided)** |
 
-Directory order: payloads (index `i`), then outboards (index `n + i`), then edges, then form
-slots. At most one edge section and one form-slot section are allowed.
+Directory order: payloads (index `i`), then outboards (index `n + i`), then parities (index
+`2n + i`, only when erasure coding is on), then edges, then form slots. At most one edge section
+and one form-slot section are allowed.
 
 ## Footer
 
 | Offset | Size | Content |
 |---|---|---|
 | 0 | 8 | `u64` number of media entries |
-| 8 + 56·i | 56 | Entry i: `kind u16` 0, `codec u16` 2, `payload index u32` 4, `outboard index u32` 8, `name_off u32` 12, `name_len u32` 16, reserved `u32` 20 = 0, BLAKE3 root 24..56 |
+| 8 + 56·i | 56 | Entry i: `kind u16` 0, `codec u16` 2, `payload index u32` 4, `outboard index u32` 8, `name_off u32` 12, `name_len u32` 16, `parity index u32` 20, BLAKE3 root 24..56 |
 | after entries | — | UTF-8 names. Offsets are relative to the footer |
 
 Each payload and each outboard is referenced by exactly one entry. The footer ends with its
@@ -120,6 +123,21 @@ no widths or offsets; this layout is decided.**
 `slot_id u32` 8, `target_node_idx u32` 12, `validation_mask u32` 16, `label_dict_ref u32` 20,
 `schema_hash_prefix u32` 24, `min_chars u16` 28, `field_type u8` 30, `crdt_rule u8` 31.
 
+## Erasure coding
+
+`erasure.rs` implements a systematic Reed-Solomon code over GF(2^8), with field polynomial
+`0x11D`. Each payload is one stripe: 6 data shards of `ceil(len / 6)` bytes (zero-padded) and 2
+parity shards. Any 2 of the 8 shards can be lost and recovered. The generator is a Vandermonde
+matrix multiplied by the inverse of its top 6 rows, so data shards are stored unchanged **(decided)**.
+
+- Erasure coding is off by default. The builder enables it with `set_erasure(true)`. The header
+  then holds `rs_k_d = 0x62`, and each payload gets a `SECTION_PARITY` section of
+  `2 · ceil(len / 6)` bytes. The footer's parity index points to it **(decided)**.
+- `Container::parse` recomputes the parity and rejects a section that differs from it.
+- Reed-Solomon repairs lost shards. It does not authenticate data, so integrity stays with the
+  BLAKE3 tree. Repair is a library function (`erasure::reconstruct`). The container does not
+  repair files on read yet.
+
 ## Change-log merge
 
 `crdt.rs` merges change logs. The state of a log is the set of its entries. An entry's
@@ -156,6 +174,8 @@ identity is the BLAKE3 hash of its 64-byte encoding.
 11. Footer entry count ≠ number of payload sections, or trailing data after the names.
 12. Node `vector_idx` out of range; vector component `-128`; vector edge range out of bounds;
     edge `target_idx` or form-slot `target_node_idx` out of range; change reserved bytes non-zero.
+13. With erasure coding, a parity section differs from the Reed-Solomon parity of its payload.
+    Without it, a footer parity index is non-zero.
 
 ## Not implemented yet
 
@@ -164,7 +184,6 @@ until they exist.
 
 - **Authenticated encryption** (AEGIS-256, Ascon-AEAD128, XChaCha20-Poly1305). Nonce construction
   and key derivation are not specified in the note.
-- **Erasure coding** (Reed-Solomon 6+2).
 - **KPACK recipes.** Recipe indices are stored but not resolved.
 - **Node and vector merge.** Only change logs are merged, by `crdt.rs`. Node and vector tables
   are not merged yet.

@@ -16,6 +16,7 @@
 //! `SECTION_FORM_SLOTS`). Each media payload has an outboard section (`SECTION_OUTBOARD`)
 //! holding its BLAKE3 integrity tree. See `integrity` and docs/KOG3.md.
 
+use crate::erasure;
 use crate::integrity::{self, NODE_LEN};
 use crate::records::{
     CHANGE_LEN, ChangeRecord, ChangeView, EDGE_LEN, EdgeRecord, EdgeView, FORM_SLOT_LEN,
@@ -45,6 +46,10 @@ pub const SECTION_EDGES: u16 = 2;
 pub const SECTION_FORM_SLOTS: u16 = 3;
 /// Integrity tree of one payload: 64-byte nodes in pre-order.
 pub const SECTION_OUTBOARD: u16 = 4;
+/// Reed-Solomon 6+2 parity of one payload: two shards, concatenated.
+pub const SECTION_PARITY: u16 = 5;
+/// Header value of `rs_k_d` for Reed-Solomon 6 data + 2 parity shards, `(k << 4) | m`.
+const ERASURE_6_2: u8 = 0x62;
 
 const TABLE_NAMES: [&str; 6] = [
     "section directory",
@@ -215,6 +220,8 @@ pub struct Section<'a> {
     pub data: &'a [u8],
     /// Integrity tree nodes for `data` (64 bytes each, pre-order).
     pub outboard: &'a [u8],
+    /// Reed-Solomon parity shards of `data`. Empty when erasure coding is off.
+    pub parity: &'a [u8],
     group_log2: u8,
 }
 
@@ -283,6 +290,7 @@ impl DirEntry {
 #[derive(Debug)]
 pub struct ContainerBuilder {
     group_log2: u8,
+    erasure: bool,
     sections: Vec<SectionInput>,
     nodes: Vec<NodeRecord>,
     vectors: Vec<VectorRecord>,
@@ -295,6 +303,7 @@ impl Default for ContainerBuilder {
     fn default() -> Self {
         Self {
             group_log2: DEFAULT_GROUP_LOG2,
+            erasure: false,
             sections: Vec::new(),
             nodes: Vec::new(),
             vectors: Vec::new(),
@@ -313,6 +322,13 @@ impl ContainerBuilder {
     /// Sets the integrity group size to `2^log2` bytes. Valid values are 10 to 24.
     pub fn set_group_log2(&mut self, log2: u8) -> &mut Self {
         self.group_log2 = log2;
+        self
+    }
+
+    /// Enables Reed-Solomon 6+2 parity for every payload. Any two shards of a payload's
+    /// stripe can then be lost and recovered with `erasure::reconstruct`.
+    pub fn set_erasure(&mut self, on: bool) -> &mut Self {
+        self.erasure = on;
         self
     }
 
@@ -390,7 +406,16 @@ impl ContainerBuilder {
         let has_edges = !self.edges.is_empty();
         let has_forms = !self.form_slots.is_empty();
         let n = self.sections.len();
-        let section_count = 2 * n + usize::from(has_edges) + usize::from(has_forms);
+        let parities: Vec<Vec<u8>> = if self.erasure {
+            self.sections
+                .iter()
+                .map(|s| erasure::encode(&s.data))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let section_count =
+            n * (2 + usize::from(self.erasure)) + usize::from(has_edges) + usize::from(has_forms);
         let off_recipes = HEADER_LEN + section_count * DIR_ENTRY_LEN;
 
         // Payloads first, then outboards, then edges and form slots. Footer entry i refers
@@ -417,6 +442,16 @@ impl ContainerBuilder {
                 elem_size,
                 count,
                 &t.outboard,
+            ));
+        }
+        for parity in &parities {
+            dir.push(place(
+                &mut payloads,
+                off_recipes,
+                SECTION_PARITY,
+                0,
+                0,
+                parity,
             ));
         }
         if has_edges {
@@ -447,14 +482,15 @@ impl ContainerBuilder {
         let off_vectors = off_nodes + node_bytes.len();
         let off_layers = off_vectors + vector_bytes.len();
         let off_footer = off_layers + change_bytes.len();
-        let footer = build_footer(&self.sections, &trees)?;
+        let footer = build_footer(&self.sections, &trees, self.erasure)?;
 
         let mut out = Vec::with_capacity(off_footer + footer.len());
         out.extend_from_slice(&KOG3_MAGIC);
         out.extend_from_slice(&KOG3_VERSION.to_le_bytes());
         out.extend_from_slice(&[0u8; 2]); // flags: none set
-        // hash = BLAKE3, AEAD = none, chunk = group size, erasure = none
-        out.extend_from_slice(&[HASH_BLAKE3, 0, self.group_log2, 0]);
+        // hash = BLAKE3, AEAD = none, chunk = group size, erasure = 6+2 or none
+        let rs = if self.erasure { ERASURE_6_2 } else { 0 };
+        out.extend_from_slice(&[HASH_BLAKE3, 0, self.group_log2, rs]);
         out.extend_from_slice(&[0u8; 4]); // header CRC, filled below
         for off in [
             HEADER_LEN,
@@ -529,6 +565,7 @@ fn place(
 fn build_footer(
     sections: &[SectionInput],
     trees: &[integrity::Tree],
+    erasure: bool,
 ) -> Result<Vec<u8>, ContainerError> {
     let n = sections.len();
     let names_start = 8 + FOOTER_ENTRY_LEN * n;
@@ -544,7 +581,9 @@ fn build_footer(
         entries.extend_from_slice(&u32_of(n + i)?.to_le_bytes());
         entries.extend_from_slice(&u32_of(name_off)?.to_le_bytes());
         entries.extend_from_slice(&u32_of(s.name.len())?.to_le_bytes());
-        entries.extend_from_slice(&[0u8; 4]);
+        // Parity index: directory index of this payload's parity section, or 0 when off.
+        let parity_idx = if erasure { u32_of(2 * n + i)? } else { 0 };
+        entries.extend_from_slice(&parity_idx.to_le_bytes());
         entries.extend_from_slice(&tree.root);
     }
     entries.extend_from_slice(&names);
@@ -603,9 +642,11 @@ impl<'a> Container<'a> {
         if buf[9] != 0 {
             return Err(ContainerError::Unsupported("AEAD"));
         }
-        if buf[11] != 0 {
-            return Err(ContainerError::Unsupported("erasure coding"));
-        }
+        let erasure = match buf[11] {
+            0 => false,
+            ERASURE_6_2 => true,
+            _ => return Err(ContainerError::Unsupported("erasure layout")),
+        };
         let group_log2 = buf[10];
         if !(integrity::MIN_LOG2..=integrity::MAX_LOG2).contains(&group_log2) {
             return Err(ContainerError::InvalidGroupSize(group_log2));
@@ -667,7 +708,7 @@ impl<'a> Container<'a> {
                 return Err(invalid("section flags must be zero"));
             }
             let expected_elem_size = match section_id {
-                SECTION_PAYLOAD => 0,
+                SECTION_PAYLOAD | SECTION_PARITY => 0,
                 SECTION_OUTBOARD => NODE_LEN as u16,
                 SECTION_EDGES => EDGE_LEN as u16,
                 SECTION_FORM_SLOTS => FORM_SLOT_LEN as u16,
@@ -719,6 +760,12 @@ impl<'a> Container<'a> {
                 "outboard sections do not match payloads",
             ));
         }
+        let parity_count = if erasure { payload_count } else { 0 };
+        if count_of(SECTION_PARITY) != parity_count {
+            return Err(ContainerError::InvalidIndex(
+                "parity sections do not match payloads",
+            ));
+        }
 
         let footer: &'a [u8] = &buf[off_footer..];
         let count = to_usize(rd_u64(footer, 0), "footer index")?;
@@ -733,6 +780,7 @@ impl<'a> Container<'a> {
 
         let mut seen_payload = vec![false; dir.len()];
         let mut seen_outboard = vec![false; dir.len()];
+        let mut seen_parity = vec![false; dir.len()];
         let mut names_end = names_start;
         let mut sections = Vec::with_capacity(count);
         for j in 0..count {
@@ -745,9 +793,7 @@ impl<'a> Container<'a> {
             let outboard_idx = rd_u32(footer, e + 8) as usize;
             let name_off = rd_u32(footer, e + 12) as usize;
             let name_len = rd_u32(footer, e + 16) as usize;
-            if rd_u32(footer, e + 20) != 0 {
-                return Err(ContainerError::InvalidIndex("footer reserved field"));
-            }
+            let parity_idx = rd_u32(footer, e + 20) as usize;
             let mut root = [0u8; 32];
             root.copy_from_slice(&footer[e + 24..e + 56]);
 
@@ -765,6 +811,21 @@ impl<'a> Container<'a> {
             if std::mem::replace(&mut seen_outboard[outboard_idx], true) {
                 return Err(ContainerError::InvalidIndex("outboard used twice"));
             }
+            let parity_entry = if erasure {
+                let entry = dir
+                    .get(parity_idx)
+                    .filter(|d| d.section_id == SECTION_PARITY)
+                    .ok_or(ContainerError::InvalidIndex("footer parity index"))?;
+                if std::mem::replace(&mut seen_parity[parity_idx], true) {
+                    return Err(ContainerError::InvalidIndex("parity used twice"));
+                }
+                Some(entry)
+            } else {
+                if parity_idx != 0 {
+                    return Err(ContainerError::InvalidIndex("footer parity index"));
+                }
+                None
+            };
             if outboard_entry.elem_count != integrity::node_count(payload.len, group_log2) as u64 {
                 return Err(ContainerError::InvalidSection {
                     index: outboard_idx,
@@ -782,8 +843,20 @@ impl<'a> Container<'a> {
 
             let data = &buf[payload.offset..payload.offset + payload.len];
             let outboard = &buf[outboard_entry.offset..outboard_entry.offset + outboard_entry.len];
-            if verify_payloads && !integrity::verify(data, outboard, &root, group_log2) {
-                return Err(ContainerError::PayloadHash { index: j });
+            let parity: &'a [u8] = match parity_entry {
+                Some(entry) => &buf[entry.offset..entry.offset + entry.len],
+                None => &buf[0..0],
+            };
+            if verify_payloads {
+                if !integrity::verify(data, outboard, &root, group_log2) {
+                    return Err(ContainerError::PayloadHash { index: j });
+                }
+                if erasure && erasure::encode(data) != parity {
+                    return Err(ContainerError::InvalidSection {
+                        index: parity_idx,
+                        reason: "parity does not match payload",
+                    });
+                }
             }
             sections.push(Section {
                 name,
@@ -792,6 +865,7 @@ impl<'a> Container<'a> {
                 root,
                 data,
                 outboard,
+                parity,
                 group_log2,
             });
         }
@@ -1198,6 +1272,61 @@ mod tests {
         assert_eq!(
             Container::parse(&bad).unwrap_err(),
             ContainerError::Misaligned("section payload")
+        );
+    }
+
+    #[test]
+    fn erasure_parity_recovers_lost_shards() {
+        let data: Vec<u8> = (0..1000).map(|i| (i * 7 % 256) as u8).collect();
+        let mut b = ContainerBuilder::new();
+        b.set_erasure(true)
+            .add("blob.bin", MediaKind::Data, codec::RAW, data.clone());
+        let bytes = b.build().unwrap();
+        let c = Container::parse(&bytes).unwrap();
+        let section = c.get("blob.bin").unwrap();
+        assert_eq!(section.parity, erasure::encode(&data).as_slice());
+
+        let len = erasure::shard_len(data.len());
+        let mut padded = data.clone();
+        padded.resize(erasure::DATA_SHARDS * len, 0);
+        let mut shards: Vec<Option<Vec<u8>>> =
+            padded.chunks(len).map(|c| Some(c.to_vec())).collect();
+        shards.extend(section.parity.chunks(len).map(|c| Some(c.to_vec())));
+        let original = shards.clone();
+        shards[1] = None;
+        shards[6] = None;
+        erasure::reconstruct(&mut shards).unwrap();
+        assert_eq!(shards, original);
+    }
+
+    #[test]
+    fn rejects_parity_that_does_not_match_payload() {
+        let mut b = ContainerBuilder::new();
+        b.set_erasure(true)
+            .add("blob.bin", MediaKind::Data, codec::RAW, vec![5u8; 300]);
+        let bytes = b.build().unwrap();
+        // One payload: directory 0 is the payload, 1 its outboard, 2 its parity.
+        let mut bad = bytes.clone();
+        bad[dir_offset(&bytes, 2)] ^= 1;
+        assert_eq!(
+            Container::parse(&bad).unwrap_err(),
+            ContainerError::InvalidSection {
+                index: 2,
+                reason: "parity does not match payload",
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_parity_index_without_erasure() {
+        let bytes = sample_bytes();
+        let off_footer = rd_u64(&bytes, 16 + 8 * 5) as usize;
+        let mut bad = bytes.clone();
+        // Parity index of the first footer entry (entry starts at footer + 8, field at +20).
+        bad[off_footer + 8 + 20] = 1;
+        assert_eq!(
+            Container::parse(&bad).unwrap_err(),
+            ContainerError::InvalidIndex("footer parity index")
         );
     }
 
