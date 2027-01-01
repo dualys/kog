@@ -1,0 +1,37 @@
+[package]
+name = "kog-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.kog]
+path = ".."
+
+[[bin]]
+name = "open"
+path = "fuzz_targets/open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "recipe"
+path = "fuzz_targets/recipe.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kpack_roundtrip"
+path = "fuzz_targets/kpack_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

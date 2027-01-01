@@ -285,10 +285,12 @@ These ideas follow from the current code. None of them changes the format yet.
   only the groups it needs, and keep the tree over compressed or uncompressed bytes as a choice.
 - **Page-aligned payloads.** Aligning payloads to 4096 bytes instead of 8 would let a mapped
   file hand payloads to SIMD code or DMA without copying.
-- **Tooling.** Done: `bundle --erasure` and `--group-log2`, `verify`, `repair`, and BLAKE3 test
-  vectors in `integrity.rs`, the `merge` command for files that share a base, and a test that
-  truncates and corrupts every byte of a sample container without panicking. Still open:
-  coverage-guided fuzzing of `open` (`cargo-fuzz`).
+- **Tooling.** Done: `bundle --erasure`, `--group-log2`, `--compress` and `--key-file`, `verify`,
+  `repair`, `merge`, BLAKE3 test vectors in `integrity.rs`, and a test that truncates and corrupts
+  every byte of a sample container without panicking. Coverage-guided fuzzing lives in `fuzz/`
+  (cargo-fuzz): `open` (containers), `recipe` (decoding) and `kpack_roundtrip`. Run with
+  `cargo +nightly fuzz run <target>`. The first run found a recipe that declared 2.2e17 bytes and
+  exhausted memory. The declared length is now capped at 1 GiB (`kpack::MAX_OUTPUT`) **(decided)**.
 - **Forward compatibility.** Reserve a "critical" bit for section types. Readers that do not know
   a critical section reject the file, and readers that do not know a non-critical one skip it.
 

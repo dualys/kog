@@ -35,6 +35,9 @@ const OP_RS: u8 = 0x06;
 const MIN_RUN: usize = 16;
 /// Shortest match worth a DELTA opcode.
 const MIN_MATCH: usize = 8;
+/// Largest output a recipe may declare. A recipe is small, but each opcode can expand to a lot,
+/// so the declared length is capped before anything is allocated.
+pub const MAX_OUTPUT: usize = 1 << 30;
 /// Largest output reserved up front. Larger outputs grow as they are decoded.
 const MAX_PREALLOC: usize = 1 << 20;
 
@@ -44,6 +47,8 @@ pub enum KpackError {
     UnknownOpcode(u8),
     /// An opcode the format reserves but does not decode (RS).
     Reserved(u8),
+    /// The declared logical length exceeds `MAX_OUTPUT`.
+    TooLarge,
     /// Output would pass the logical length declared in the header.
     Overflow,
     /// A DELTA distance is zero or points before the start of the output.
@@ -62,6 +67,10 @@ impl fmt::Display for KpackError {
             Self::Truncated => write!(f, "recipe is truncated"),
             Self::UnknownOpcode(op) => write!(f, "unknown recipe opcode {op:#04x}"),
             Self::Reserved(op) => write!(f, "recipe opcode {op:#04x} is reserved"),
+            Self::TooLarge => write!(
+                f,
+                "recipe declares an output larger than {MAX_OUTPUT} bytes"
+            ),
             Self::Overflow => write!(f, "recipe output exceeds its logical length"),
             Self::BadDistance => write!(f, "recipe DELTA distance is out of range"),
             Self::DictRange => write!(f, "recipe dictionary range is out of bounds"),
@@ -123,7 +132,10 @@ pub fn encode(data: &[u8]) -> Vec<u8> {
 pub fn decode(recipe: &[u8], dict: &[u8]) -> Result<Vec<u8>, KpackError> {
     let header = recipe.get(..8).ok_or(KpackError::Truncated)?;
     let logical = u64::from_le_bytes(header.try_into().expect("eight bytes"));
-    let logical = usize::try_from(logical).map_err(|_| KpackError::Overflow)?;
+    let logical = usize::try_from(logical).map_err(|_| KpackError::TooLarge)?;
+    if logical > MAX_OUTPUT {
+        return Err(KpackError::TooLarge);
+    }
 
     let mut out = Vec::with_capacity(logical.min(MAX_PREALLOC));
     let mut pos = 8usize;
@@ -354,6 +366,16 @@ mod tests {
         short.extend_from_slice(&5u32.to_le_bytes());
         short.push(1);
         assert_eq!(decode(&short, &[]), Err(KpackError::LengthMismatch));
+    }
+
+    #[test]
+    fn rejects_a_declared_length_beyond_the_cap() {
+        // The fuzzer found a 14-byte recipe declaring 2.2e17 bytes, then an RLE opcode.
+        let mut huge = (MAX_OUTPUT as u64 + 1).to_le_bytes().to_vec();
+        huge.push(OP_RLE);
+        huge.extend_from_slice(&u32::MAX.to_le_bytes());
+        huge.push(0);
+        assert_eq!(decode(&huge, &[]), Err(KpackError::TooLarge));
     }
 
     #[test]
