@@ -4,6 +4,7 @@ pub mod crdt;
 pub mod crypto;
 pub mod erasure;
 pub mod integrity;
+pub mod kpack;
 pub mod merge;
 pub mod records;
 pub mod repair;

@@ -51,7 +51,7 @@ given **(decided)**.
 |---|---|---|
 | 0 | 2 | `section_id` |
 | 2 | 2 | `elem_size` |
-| 4 | 4 | `flags`, must be 0 |
+| 4 | 4 | `flags`: bit 0 on a payload = stored as a KPACK recipe. Other bits must be 0 **(decided)** |
 | 8 | 8 | `offset` |
 | 16 | 8 | `byte_len` |
 | 24 | 8 | `elem_count` |
@@ -178,6 +178,35 @@ GHSA-j2r6-2m5c-vgh5 (counter overflow in `chacha20` before 0.2.3).
 The header sets `aead_algo = 1` and flag bit 1. The container's plaintext sections are read only
 with the key. Header, records, names and the change log stay in clear.
 
+## KPACK recipes
+
+`kpack.rs` rebuilds a byte string from a chain of opcodes. The design note names the opcodes but
+gives no encodings, so the layout below is a decision **(decided)**. A recipe is a `u64`
+logical length, then opcodes until the end. Integers are little-endian. Decoding checks every
+bound, and the output must end at exactly the logical length.
+
+| Opcode | Name | Operands | Output |
+|---|---|---|---|
+| `0x00` | LIT | `len u32`, `len` bytes | the literal bytes |
+| `0x01` | RLE | `len u32`, `byte u8` | `len` copies of `byte` |
+| `0x02` | DICT | `offset u32`, `len u32` | `dict[offset..offset+len]` |
+| `0x03` | DELTA | `distance u32`, `len u32` | `len` bytes copied from `distance` bytes back, overlap allowed |
+| `0x04` | SEED | `key [u8; 32]`, `len u32`, `count u32`, `count × (pos u32, value u8)` | `len` bytes of BLAKE3 XOF keystream under `key`, with the listed bytes replaced |
+| `0x05` | XOR | `offset u32`, `len u32`, `len` mask bytes | `dict[offset..]` XOR the mask |
+| `0x06` | RS | reserved | rejected |
+
+- **RS is reserved, not a recipe op.** Erasure coding lives in the container (`SECTION_PARITY`).
+  A recipe cannot repair itself with it **(decided)**.
+- **SEED uses BLAKE3, not ChaCha20.** BLAKE3 is already a dependency **(decided)**.
+- **The dictionary is empty in a container.** DICT and XOR decode only with a dictionary given to
+  `kpack::decode`. The encoder emits LIT, RLE and DELTA only. It finds runs of 16 bytes or more
+  (RLE), and matches of 8 bytes or more (DELTA) through a 4-byte hash.
+- **Use in a container.** `ContainerBuilder::set_compression(true)` stores each plaintext
+  payload as a recipe. The directory flag bit 0 marks it, and the integrity tree, parity and
+  encryption cover the recipe bytes. `Section::contents` decrypts, then decodes. No key is needed
+  for an unencrypted recipe.
+- Node `recipe_idx` fields are still not resolved. Recipes apply to payloads only.
+
 ## Change-log merge
 
 `crdt.rs` merges change logs. The state of a log is the set of its entries. An entry's
@@ -208,8 +237,8 @@ identity is the BLAKE3 hash of its 64-byte encoding.
 3. Header CRC-32C mismatch.
 4. An offset is unaligned, below 64, out of order, or beyond the buffer.
 5. A region length is not a multiple of its record size.
-6. A directory entry has an unknown `section_id`, a non-zero `flags`, a wrong `elem_size`, or
-   `elem_count × elem_size ≠ byte_len`.
+6. A directory entry has an unknown `section_id`, a flag other than bit 0 on a payload (recipe),
+   a wrong `elem_size`, or `elem_count × elem_size ≠ byte_len`.
 7. A payload is unaligned, or lies outside `[off_recipes, off_nodes)`.
 8. Outboard sections do not match payload sections one-to-one.
 9. A footer index entry is out of range, duplicated, points to a section of the wrong type, has
@@ -229,7 +258,8 @@ identity is the BLAKE3 hash of its 64-byte encoding.
 These are described in the design note and are reserved in the header. Setting them is rejected
 until they exist.
 
-- **KPACK recipes.** Recipe indices are stored but not resolved.
+- **Node `recipe_idx`.** Node records still refer to a recipe index that is not resolved. Payload
+  recipes (see KPACK recipes) are flagged per payload instead.
 - **Node and vector merge.** Only change logs are merged, by `crdt.rs`. Node and vector tables
   are not merged yet.
 

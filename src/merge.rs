@@ -74,6 +74,7 @@ pub fn merge_files(a: &[u8], b: &[u8]) -> Result<Merged, MergeFileError> {
                 && x.codec == y.codec
                 && x.data == y.data
                 && x.seal == y.seal
+                && x.is_compressed() == y.is_compressed()
         });
     if !same_sections {
         return Err(MergeFileError::BaseMismatch("media sections"));
@@ -117,11 +118,15 @@ pub fn merge_files(a: &[u8], b: &[u8]) -> Result<Merged, MergeFileError> {
         .set_erasure(a.erasure())
         .set_encrypted(a.encrypted());
     for s in a.sections() {
-        if s.is_encrypted() {
-            builder.add_sealed(s.name, s.kind, s.codec, s.data.to_vec(), s.seal.to_vec());
-        } else {
-            builder.add(s.name, s.kind, s.codec, s.data.to_vec());
-        }
+        let seal = s.is_encrypted().then(|| s.seal.to_vec());
+        builder.add_stored(
+            s.name,
+            s.kind,
+            s.codec,
+            s.data.to_vec(),
+            seal,
+            s.is_compressed(),
+        );
     }
     for n in a.nodes() {
         builder.add_node(n.to_record());

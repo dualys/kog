@@ -27,9 +27,13 @@ fn run_bundle(
     erasure: bool,
     group_log2: u8,
     key: Option<Key>,
+    compress: bool,
 ) -> Result<(), String> {
     let mut builder = ContainerBuilder::new();
-    builder.set_group_log2(group_log2).set_erasure(erasure);
+    builder
+        .set_group_log2(group_log2)
+        .set_erasure(erasure)
+        .set_compression(compress);
     if let Some(key) = key {
         builder.set_key(key);
     }
@@ -74,6 +78,15 @@ fn run_list(file: &Path) -> Result<(), String> {
         } else {
             "none"
         }
+    );
+    println!(
+        "Compression   : KPACK on {} of {} payloads",
+        container
+            .sections()
+            .iter()
+            .filter(|s| s.is_compressed())
+            .count(),
+        container.sections().len()
     );
     for s in container.sections() {
         println!(
@@ -158,12 +171,10 @@ fn run_extract(file: &Path, output: &Path, key: Option<Key>) -> Result<(), Strin
             .file_name()
             .ok_or_else(|| format!("Unsafe section name: {:?}", s.name))?;
         let dest = output.join(safe);
-        let plain = if s.is_encrypted() {
-            let key = key.ok_or("the container is encrypted; pass --key-file")?;
-            s.plaintext(&key).map_err(|e| e.to_string())?
-        } else {
-            s.data.to_vec()
-        };
+        if s.is_encrypted() && key.is_none() {
+            return Err("the container is encrypted; pass --key-file".to_string());
+        }
+        let plain = s.contents(key.as_ref()).map_err(|e| e.to_string())?;
         fs::write(&dest, plain).map_err(|e| format!("Cannot write {}: {e}", dest.display()))?;
         println!("Extracted {}", dest.display());
     }
@@ -203,6 +214,12 @@ fn main() {
                         .value_parser(value_parser!(u8).range(10..=24))
                         .default_value("14")
                         .help("Integrity group size as log2 of bytes (10 to 24; 14 = 16 KiB)"),
+                )
+                .arg(
+                    Arg::new("compress")
+                        .long("compress")
+                        .action(ArgAction::SetTrue)
+                        .help("Store each payload as a KPACK recipe"),
                 )
                 .arg(
                     Arg::new("key-file")
@@ -276,8 +293,16 @@ fn main() {
             let output = PathBuf::from(sub.get_one::<String>("output").expect("output required"));
             let erasure = sub.get_flag("erasure");
             let group_log2 = *sub.get_one::<u8>("group-log2").expect("default set");
-            read_optional_key(sub.get_one::<PathBuf>("key-file"))
-                .and_then(|key| run_bundle(&files, &output, erasure, group_log2, key))
+            read_optional_key(sub.get_one::<PathBuf>("key-file")).and_then(|key| {
+                run_bundle(
+                    &files,
+                    &output,
+                    erasure,
+                    group_log2,
+                    key,
+                    sub.get_flag("compress"),
+                )
+            })
         }
         Some(("list", sub)) => {
             let file = PathBuf::from(sub.get_one::<String>("file").expect("file required"));

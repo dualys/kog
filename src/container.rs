@@ -15,13 +15,14 @@
 //! Edges and form slots are stored as payload sections (`SECTION_EDGES`,
 //! `SECTION_FORM_SLOTS`). Each media payload has an outboard section (`SECTION_OUTBOARD`) holding
 //! its BLAKE3 integrity tree. With erasure coding it also has a parity section, and with
-//! encryption a seal section (`SECTION_SEAL`). See `integrity`, `erasure`, `crypto` and
-//! docs/KOG3.md.
+//! encryption a seal section (`SECTION_SEAL`). A payload may be stored as a KPACK recipe, which
+//! the directory flags mark. See `integrity`, `erasure`, `crypto`, `kpack` and docs/KOG3.md.
 
 use crate::crc::crc32c_compute;
 use crate::crypto::{self, Key, SEAL_LEN};
 use crate::erasure;
 use crate::integrity::{self, NODE_LEN};
+use crate::kpack;
 use crate::records::{
     CHANGE_LEN, ChangeRecord, ChangeView, EDGE_LEN, EdgeRecord, EdgeView, FORM_SLOT_LEN,
     FormSlotRecord, FormSlotView, NODE_LEN as RECORD_NODE_LEN, NodeRecord, NodeView, VECTOR_LEN,
@@ -49,6 +50,8 @@ const AEAD_XCHACHA20: u8 = 1;
 const FLAG_AEAD: u16 = 0b10;
 /// Header value of `rs_k_d` for Reed-Solomon 6 data + 2 parity shards, `(k << 4) | m`.
 const ERASURE_6_2: u8 = 0x62;
+/// Directory flag of a payload stored as a KPACK recipe.
+const FLAG_COMPRESSED: u32 = 1;
 
 /// Media payload, described by the footer index.
 pub const SECTION_PAYLOAD: u16 = 1;
@@ -180,13 +183,15 @@ pub enum ContainerError {
         index: usize,
         reason: &'static str,
     },
-    /// An encrypted container was built, but a plaintext section has no key to encrypt it.
+    /// The container is encrypted, and no key was given.
     MissingKey,
     /// Group `group` of an encrypted payload did not authenticate. The key is wrong, or the data
     /// was changed.
     Authentication {
         group: usize,
     },
+    /// A compressed payload does not decode as a KPACK recipe.
+    InvalidRecipe(String),
 }
 
 impl fmt::Display for ContainerError {
@@ -229,6 +234,7 @@ impl fmt::Display for ContainerError {
                     "group {group} failed authentication: wrong key or damaged data"
                 )
             }
+            Self::InvalidRecipe(reason) => write!(f, "invalid KPACK recipe: {reason}"),
         }
     }
 }
@@ -243,7 +249,7 @@ pub struct Section<'a> {
     pub codec: u16,
     /// BLAKE3 hash of `data`, the stored bytes. Equal to `blake3::hash(data)` when unencrypted.
     pub root: [u8; 32],
-    /// Stored bytes: the plaintext, or ciphertext when the container is encrypted.
+    /// Stored bytes: the plaintext or its KPACK recipe, as ciphertext when encrypted.
     pub data: &'a [u8],
     /// Integrity tree nodes for `data` (64 bytes each, pre-order).
     pub outboard: &'a [u8],
@@ -252,6 +258,7 @@ pub struct Section<'a> {
     /// Nonce and tag of each group, `SEAL_LEN` bytes per group. Empty when not encrypted.
     pub seal: &'a [u8],
     encrypted: bool,
+    compressed: bool,
     parity_index: usize,
     group_log2: u8,
 }
@@ -265,6 +272,11 @@ impl Section<'_> {
     /// Whether `data` is ciphertext.
     pub fn is_encrypted(&self) -> bool {
         self.encrypted
+    }
+
+    /// Whether `data` is a KPACK recipe.
+    pub fn is_compressed(&self) -> bool {
+        self.compressed
     }
 
     /// Checks group `index` given its stored bytes. Only this group and the outboard are needed,
@@ -285,14 +297,27 @@ impl Section<'_> {
         integrity::verify(self.data, self.outboard, &self.root, self.group_log2)
     }
 
-    /// Returns the plaintext. An unencrypted section is returned as stored. An encrypted one is
-    /// decrypted, and every group is authenticated against its seal.
-    pub fn plaintext(&self, key: &Key) -> Result<Vec<u8>, ContainerError> {
-        if !self.encrypted {
-            return Ok(self.data.to_vec());
+    /// Returns the media bytes. An encrypted payload needs `key`: it is decrypted, and every group
+    /// is authenticated. A compressed payload is then decoded with KPACK. Without encryption no
+    /// key is needed.
+    pub fn contents(&self, key: Option<&Key>) -> Result<Vec<u8>, ContainerError> {
+        let stored = if self.encrypted {
+            let key = key.ok_or(ContainerError::MissingKey)?;
+            crypto::open(key, self.data, self.seal, self.group_size())
+                .map_err(|group| ContainerError::Authentication { group })?
+        } else {
+            self.data.to_vec()
+        };
+        if self.compressed {
+            kpack::decode(&stored, &[]).map_err(|e| ContainerError::InvalidRecipe(e.to_string()))
+        } else {
+            Ok(stored)
         }
-        crypto::open(key, self.data, self.seal, self.group_size())
-            .map_err(|group| ContainerError::Authentication { group })
+    }
+
+    /// Returns the media bytes with `key`. See `contents`.
+    pub fn plaintext(&self, key: &Key) -> Result<Vec<u8>, ContainerError> {
+        self.contents(Some(key))
     }
 }
 
@@ -310,25 +335,32 @@ pub struct Container<'a> {
     form_slots: &'a [u8],
 }
 
-/// Stored bytes and seals of one section.
-type Stored = (Vec<u8>, Vec<u8>);
-
 /// A media section as added to the builder, before it is stored.
 #[derive(Debug)]
 struct SectionInput {
     name: String,
     kind: MediaKind,
     codec: u16,
-    /// Plaintext, or ciphertext when `seal` is set.
+    /// Plaintext, or the stored bytes when `seal` is set.
     data: Vec<u8>,
-    /// Seals of `data`, when `data` is already ciphertext.
+    /// Seals of `data`, when `data` is already encrypted.
     seal: Option<Vec<u8>>,
+    /// Whether `data` is already a KPACK recipe.
+    compressed: bool,
+}
+
+/// The stored form of one section: its bytes, its seals, and whether it is a recipe.
+struct Stored {
+    data: Vec<u8>,
+    seal: Vec<u8>,
+    compressed: bool,
 }
 
 /// Section directory entry. Offsets are absolute.
 struct DirEntry {
     section_id: u16,
     elem_size: u16,
+    flags: u32,
     offset: usize,
     len: usize,
     elem_count: u64,
@@ -339,6 +371,7 @@ impl DirEntry {
         let mut b = [0u8; DIR_ENTRY_LEN];
         b[0..2].copy_from_slice(&self.section_id.to_le_bytes());
         b[2..4].copy_from_slice(&self.elem_size.to_le_bytes());
+        b[4..8].copy_from_slice(&self.flags.to_le_bytes());
         b[8..16].copy_from_slice(&(self.offset as u64).to_le_bytes());
         b[16..24].copy_from_slice(&(self.len as u64).to_le_bytes());
         b[24..32].copy_from_slice(&self.elem_count.to_le_bytes());
@@ -352,6 +385,7 @@ impl DirEntry {
 pub struct ContainerBuilder {
     group_log2: u8,
     erasure: bool,
+    compress: bool,
     key: Option<Key>,
     encrypted: bool,
     sections: Vec<SectionInput>,
@@ -367,6 +401,7 @@ impl Default for ContainerBuilder {
         Self {
             group_log2: DEFAULT_GROUP_LOG2,
             erasure: false,
+            compress: false,
             key: None,
             encrypted: false,
             sections: Vec::new(),
@@ -397,6 +432,12 @@ impl ContainerBuilder {
         self
     }
 
+    /// Stores each plaintext payload as a KPACK recipe when the container is built.
+    pub fn set_compression(&mut self, on: bool) -> &mut Self {
+        self.compress = on;
+        self
+    }
+
     /// Encrypts every plaintext section with `key` when the container is built.
     pub fn set_key(&mut self, key: Key) -> &mut Self {
         self.key = Some(key);
@@ -423,26 +464,30 @@ impl ContainerBuilder {
             codec,
             data: data.into(),
             seal: None,
+            compressed: false,
         });
         self
     }
 
-    /// Adds a section that is already encrypted, with its seals. Used to copy an encrypted
-    /// section without its key.
-    pub fn add_sealed(
+    /// Adds a section with its stored bytes exactly as read from another container. `seal` is
+    /// `Some` when the bytes are ciphertext, and `compressed` when they are a KPACK recipe. No key
+    /// is needed, which is how repair and merge copy sections.
+    pub fn add_stored(
         &mut self,
         name: impl Into<String>,
         kind: MediaKind,
         codec: u16,
-        ciphertext: impl Into<Vec<u8>>,
-        seal: impl Into<Vec<u8>>,
+        stored: impl Into<Vec<u8>>,
+        seal: Option<Vec<u8>>,
+        compressed: bool,
     ) -> &mut Self {
         self.sections.push(SectionInput {
             name: name.into(),
             kind,
             codec,
-            data: ciphertext.into(),
-            seal: Some(seal.into()),
+            data: stored.into(),
+            seal,
+            compressed,
         });
         self
     }
@@ -472,19 +517,39 @@ impl ContainerBuilder {
         push(&mut self.form_slots, slot)
     }
 
-    /// The stored bytes and seals of each section, in order. Seals are empty when the container
-    /// is not encrypted.
+    /// The stored form of each section, in order. Seals are empty when the container is not
+    /// encrypted.
     fn stored_sections(&self, encrypted: bool) -> Result<Vec<Stored>, ContainerError> {
         let group = 1usize << self.group_log2;
         self.sections
             .iter()
-            .map(|s| match &s.seal {
-                Some(seal) => Ok((s.data.clone(), seal.clone())),
-                None if encrypted => {
-                    let key = self.key.ok_or(ContainerError::MissingKey)?;
-                    Ok(crypto::seal(&key, &s.data, group))
+            .map(|s| {
+                if let Some(seal) = &s.seal {
+                    return Ok(Stored {
+                        data: s.data.clone(),
+                        seal: seal.clone(),
+                        compressed: s.compressed,
+                    });
                 }
-                None => Ok((s.data.clone(), Vec::new())),
+                let (plain, compressed) = if self.compress && !s.compressed {
+                    (kpack::encode(&s.data), true)
+                } else {
+                    (s.data.clone(), s.compressed)
+                };
+                if !encrypted {
+                    return Ok(Stored {
+                        data: plain,
+                        seal: Vec::new(),
+                        compressed,
+                    });
+                }
+                let key = self.key.ok_or(ContainerError::MissingKey)?;
+                let (data, seal) = crypto::seal(&key, &plain, group);
+                Ok(Stored {
+                    data,
+                    seal,
+                    compressed,
+                })
             })
             .collect()
     }
@@ -519,12 +584,12 @@ impl ContainerBuilder {
 
         let trees: Vec<integrity::Tree> = stored
             .iter()
-            .map(|(data, _)| integrity::build(data, self.group_log2))
+            .map(|st| integrity::build(&st.data, self.group_log2))
             .collect();
         let parities: Vec<Vec<u8>> = if self.erasure {
             stored
                 .iter()
-                .map(|(data, _)| erasure::encode(data, group))
+                .map(|st| erasure::encode(&st.data, group))
                 .collect()
         } else {
             Vec::new()
@@ -542,15 +607,10 @@ impl ContainerBuilder {
         // coding), seals (next, with encryption), then edges and form slots.
         let mut payloads = Vec::new();
         let mut dir = Vec::with_capacity(section_count);
-        for (data, _) in &stored {
-            dir.push(place(
-                &mut payloads,
-                off_recipes,
-                SECTION_PAYLOAD,
-                0,
-                0,
-                data,
-            ));
+        for st in &stored {
+            let mut entry = place(&mut payloads, off_recipes, SECTION_PAYLOAD, 0, 0, &st.data);
+            entry.flags = if st.compressed { FLAG_COMPRESSED } else { 0 };
+            dir.push(entry);
         }
         for t in &trees {
             let count = (t.outboard.len() / NODE_LEN) as u64;
@@ -575,15 +635,15 @@ impl ContainerBuilder {
             ));
         }
         if encrypted {
-            for (_, seal) in &stored {
-                let count = (seal.len() / SEAL_LEN) as u64;
+            for st in &stored {
+                let count = (st.seal.len() / SEAL_LEN) as u64;
                 dir.push(place(
                     &mut payloads,
                     off_recipes,
                     SECTION_SEAL,
                     SEAL_LEN as u16,
                     count,
-                    seal,
+                    &st.seal,
                 ));
             }
         }
@@ -671,7 +731,7 @@ fn pad_to_align(v: &mut Vec<u8>) {
     }
 }
 
-/// Appends `data` to the payload region, returning its directory entry.
+/// Appends `data` to the payload region, returning its directory entry with no flags set.
 /// `base` is the absolute offset of the payload region.
 fn place(
     payloads: &mut Vec<u8>,
@@ -687,6 +747,7 @@ fn place(
     DirEntry {
         section_id,
         elem_size,
+        flags: 0,
         offset,
         len: data.len(),
         elem_count,
@@ -700,7 +761,7 @@ fn place(
 /// seal digest 64..96 (zero without encryption). Name offsets are relative to the footer.
 fn build_footer(
     sections: &[SectionInput],
-    stored: &[(Vec<u8>, Vec<u8>)],
+    stored: &[Stored],
     trees: &[integrity::Tree],
     erasure: bool,
     encrypted: bool,
@@ -711,7 +772,7 @@ fn build_footer(
     let mut entries = Vec::with_capacity(names_start);
     let mut names = Vec::new();
     entries.extend_from_slice(&(n as u64).to_le_bytes());
-    for (i, ((s, (_, seal)), tree)) in sections.iter().zip(stored).zip(trees).enumerate() {
+    for (i, ((s, st), tree)) in sections.iter().zip(stored).zip(trees).enumerate() {
         let name_off = names_start + names.len();
         names.extend_from_slice(s.name.as_bytes());
         entries.extend_from_slice(&(s.kind as u16).to_le_bytes());
@@ -727,7 +788,7 @@ fn build_footer(
         entries.extend_from_slice(&[0u8; 4]);
         entries.extend_from_slice(&tree.root);
         let digest = if encrypted {
-            *blake3::hash(seal).as_bytes()
+            *blake3::hash(&st.seal).as_bytes()
         } else {
             [0u8; 32]
         };
@@ -759,7 +820,7 @@ fn section_slice<'a>(buf: &'a [u8], dir: &[DirEntry], id: u16) -> &'a [u8] {
 impl<'a> Container<'a> {
     /// Validates the whole file: structure first, then every payload against its BLAKE3
     /// tree and, with erasure coding, its parity. Encrypted payloads are not decrypted here; use
-    /// `Section::plaintext` for that.
+    /// `Section::contents` for that.
     pub fn parse(buf: &'a [u8]) -> Result<Self, ContainerError> {
         let container = Self::open(buf)?;
         container.verify()?;
@@ -862,8 +923,14 @@ impl<'a> Container<'a> {
                 |reason: &'static str| ContainerError::InvalidSection { index: i, reason };
             let section_id = rd_u16(buf, e);
             let elem_size = rd_u16(buf, e + 2);
-            if rd_u32(buf, e + 4) != 0 {
-                return Err(invalid("section flags must be zero"));
+            let entry_flags = rd_u32(buf, e + 4);
+            let allowed_flags = if section_id == SECTION_PAYLOAD {
+                FLAG_COMPRESSED
+            } else {
+                0
+            };
+            if entry_flags & !allowed_flags != 0 {
+                return Err(invalid("unknown section flags"));
             }
             let expected_elem_size = match section_id {
                 SECTION_PAYLOAD | SECTION_PARITY => 0,
@@ -899,6 +966,7 @@ impl<'a> Container<'a> {
             dir.push(DirEntry {
                 section_id,
                 elem_size,
+                flags: entry_flags,
                 offset,
                 len,
                 elem_count,
@@ -1073,6 +1141,7 @@ impl<'a> Container<'a> {
                 parity,
                 seal,
                 encrypted,
+                compressed: payload.flags & FLAG_COMPRESSED != 0,
                 parity_index: parity_idx,
                 group_log2,
             });
@@ -1598,6 +1667,7 @@ mod tests {
             section.plaintext(&[1u8; 32]),
             Err(ContainerError::Authentication { group: 0 })
         );
+        assert_eq!(section.contents(None), Err(ContainerError::MissingKey));
     }
 
     #[test]
@@ -1607,7 +1677,7 @@ mod tests {
         assert!(!c.encrypted());
         let section = c.get("a.txt").unwrap();
         assert!(section.seal.is_empty());
-        assert_eq!(section.plaintext(&KEY).unwrap(), b"payload");
+        assert_eq!(section.contents(None).unwrap(), b"payload");
     }
 
     #[test]
@@ -1619,7 +1689,7 @@ mod tests {
     }
 
     #[test]
-    fn sealed_sections_are_copied_without_the_key() {
+    fn stored_sections_are_copied_without_the_key() {
         let mut b = ContainerBuilder::new();
         b.set_key(KEY)
             .add("a.txt", MediaKind::Text, codec::UTF8, "secret text");
@@ -1628,7 +1698,14 @@ mod tests {
         let s = source.get("a.txt").unwrap();
 
         let mut copy = ContainerBuilder::new();
-        copy.add_sealed("a.txt", s.kind, s.codec, s.data.to_vec(), s.seal.to_vec());
+        copy.add_stored(
+            "a.txt",
+            s.kind,
+            s.codec,
+            s.data.to_vec(),
+            Some(s.seal.to_vec()),
+            s.is_compressed(),
+        );
         let bytes = copy.build().unwrap();
         let c = Container::parse(&bytes).unwrap();
         assert_eq!(
@@ -1653,6 +1730,79 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn compressed_payload_decodes_to_its_original_bytes() {
+        let plain = vec![b'a'; 5000];
+        let mut b = ContainerBuilder::new();
+        b.set_compression(true)
+            .add("run.txt", MediaKind::Text, codec::UTF8, plain.clone());
+        let bytes = b.build().unwrap();
+        let c = Container::parse(&bytes).unwrap();
+        let s = c.get("run.txt").unwrap();
+        assert!(s.is_compressed());
+        assert!(s.data.len() < plain.len());
+        assert_eq!(s.contents(None).unwrap(), plain);
+    }
+
+    #[test]
+    fn compressed_and_encrypted_payload_needs_the_key() {
+        let plain = vec![b'z'; 3000];
+        let mut b = ContainerBuilder::new();
+        b.set_compression(true).set_key(KEY).add(
+            "run.bin",
+            MediaKind::Data,
+            codec::RAW,
+            plain.clone(),
+        );
+        let bytes = b.build().unwrap();
+        let c = Container::parse(&bytes).unwrap();
+        let s = c.get("run.bin").unwrap();
+        assert!(s.is_compressed() && s.is_encrypted());
+        assert_eq!(s.contents(None), Err(ContainerError::MissingKey));
+        assert_eq!(s.plaintext(&KEY).unwrap(), plain);
+    }
+
+    #[test]
+    fn stored_recipes_keep_their_flag_when_copied() {
+        let plain = vec![b'q'; 2000];
+        let mut b = ContainerBuilder::new();
+        b.set_compression(true)
+            .add("r.txt", MediaKind::Text, codec::UTF8, plain.clone());
+        let source = b.build().unwrap();
+        let s = *Container::parse(&source).unwrap().get("r.txt").unwrap();
+        assert!(s.is_compressed());
+
+        let mut copy = ContainerBuilder::new();
+        copy.add_stored(
+            "r.txt",
+            s.kind,
+            s.codec,
+            s.data.to_vec(),
+            None,
+            s.is_compressed(),
+        );
+        let bytes = copy.build().unwrap();
+        let copied = Container::parse(&bytes).unwrap();
+        let section = copied.get("r.txt").unwrap();
+        assert!(section.is_compressed());
+        assert_eq!(section.contents(None).unwrap(), plain);
+    }
+
+    #[test]
+    fn rejects_flags_other_than_compression_on_payloads() {
+        // Directory entry 1 is the outboard of the sample payload; its flags word is at +4.
+        let bytes = sample_bytes();
+        let mut bad = bytes.clone();
+        bad[HEADER_LEN + DIR_ENTRY_LEN + 4] = 1;
+        assert_eq!(
+            Container::open(&bad).unwrap_err(),
+            ContainerError::InvalidSection {
+                index: 1,
+                reason: "unknown section flags",
+            }
+        );
     }
 
     #[test]
@@ -1682,7 +1832,10 @@ mod tests {
     #[test]
     fn truncation_and_corruption_never_panic() {
         let mut b = ContainerBuilder::new();
-        b.set_erasure(true).set_group_log2(10).set_key(KEY);
+        b.set_erasure(true)
+            .set_group_log2(10)
+            .set_key(KEY)
+            .set_compression(true);
         b.add("a.txt", MediaKind::Text, codec::UTF8, vec![b'x'; 1500]);
         let v = b.add_vector(vector(0, 0));
         let n = b.add_node(node(1, v));

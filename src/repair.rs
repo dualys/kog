@@ -68,19 +68,16 @@ pub fn repair(buf: &[u8]) -> Result<(Vec<u8>, RepairReport), RepairError> {
             unrecoverable.push(section.name.to_string());
             section.data.to_vec()
         };
-        // Encrypted payloads are repaired as stored ciphertext, so the seals are kept as they are
-        // and no key is needed.
-        if container.encrypted() {
-            builder.add_sealed(
-                section.name,
-                section.kind,
-                section.codec,
-                data,
-                section.seal.to_vec(),
-            );
-        } else {
-            builder.add(section.name, section.kind, section.codec, data);
-        }
+        // Stored bytes are copied as they are, with their seals and recipe flag, so no key is needed.
+        let seal = section.is_encrypted().then(|| section.seal.to_vec());
+        builder.add_stored(
+            section.name,
+            section.kind,
+            section.codec,
+            data,
+            seal,
+            section.is_compressed(),
+        );
     }
     if !unrecoverable.is_empty() {
         return Err(RepairError::Unrecoverable(unrecoverable));
