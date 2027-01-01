@@ -1,21 +1,61 @@
-//! Conteneur multimédia KOG3 — indépendant de Kōgnitara.
+//! KOG3 container: a neutral, little-endian, bounds-checked binary file.
 //!
-//! Un fichier `.kog` de ce type embarque n'importe quel média (texte, image, son,
-//! vidéo, données) sous forme de sections typées. Little-Endian strict, zéro-copie,
-//! aucune section ne peut sortir des bornes du fichier.
+//! Every offset is absolute and every integer is little-endian.
 //!
-//! Disposition : `KogHeaderV3 (64 o)` | `SectionDirEntry × n (32 o)` | noms | charges (alignées 8 o).
+//! | Region | Range | Content |
+//! |---|---|---|
+//! | Header | `[0, 64)` | magic, version, flags, algorithm settings, six table offsets, header CRC-32C |
+//! | Section directory | `[off_section_dir, off_recipes)` | `DirEntry` × n, 32 bytes each |
+//! | Payloads | `[off_recipes, off_nodes)` | media payloads and integrity outboards, 8-byte aligned |
+//! | Nodes | `[off_nodes, off_vectors)` | `NodeRecord` × n, 64 bytes each |
+//! | Vectors | `[off_vectors, off_layers_forms)` | `VectorRecord` × n, 32 bytes each |
+//! | Change log | `[off_layers_forms, off_footer)` | `ChangeRecord` × n, 64 bytes each |
+//! | Footer | `[off_footer, file_len)` | media index with BLAKE3 roots, then names |
+//!
+//! Edges and form slots are stored as payload sections (`SECTION_EDGES`,
+//! `SECTION_FORM_SLOTS`). Each media payload has an outboard section (`SECTION_OUTBOARD`)
+//! holding its BLAKE3 integrity tree. See `integrity` and docs/KOG3.md.
 
-use crate::binary::crc32c_compute;
+use crate::integrity::{self, NODE_LEN};
+use crate::records::{
+    CHANGE_LEN, ChangeRecord, ChangeView, EDGE_LEN, EdgeRecord, EdgeView, FORM_SLOT_LEN,
+    FormSlotRecord, FormSlotView, NODE_LEN as RECORD_NODE_LEN, NodeRecord, NodeView,
+    VECTOR_LEN, VectorRecord, VectorView, rd_u16, rd_u32, rd_u64, records,
+};
 use std::fmt;
 
 pub const KOG3_MAGIC: [u8; 4] = *b"KOG3";
 pub const KOG3_VERSION: u16 = 1;
 pub const HEADER_LEN: usize = 64;
-pub const ENTRY_LEN: usize = 32;
-const PAYLOAD_ALIGN: usize = 8;
+pub const DIR_ENTRY_LEN: usize = 32;
+/// Footer entry: kind, codec, payload index, outboard index, name offset and length, reserved,
+/// then the 32-byte BLAKE3 root.
+const FOOTER_ENTRY_LEN: usize = 56;
+const ALIGN: usize = 8;
+/// Group size used when none is set: 2^14 = 16 KiB.
+pub const DEFAULT_GROUP_LOG2: u8 = 14;
+/// Header value for BLAKE3, the only hash algorithm defined.
+const HASH_BLAKE3: u8 = 0;
 
-/// Famille de média d'une section.
+/// Media payload, described by the footer index.
+pub const SECTION_PAYLOAD: u16 = 1;
+/// Packed `EdgeRecord`s. Vector `edge_head` and `edge_count` index into this table.
+pub const SECTION_EDGES: u16 = 2;
+/// Packed `FormSlotRecord`s.
+pub const SECTION_FORM_SLOTS: u16 = 3;
+/// Integrity tree of one payload: 64-byte nodes in pre-order.
+pub const SECTION_OUTBOARD: u16 = 4;
+
+const TABLE_NAMES: [&str; 6] = [
+    "section directory",
+    "payloads",
+    "nodes",
+    "vectors",
+    "change log",
+    "footer",
+];
+
+/// Media family of a section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
 pub enum MediaKind {
@@ -23,7 +63,7 @@ pub enum MediaKind {
     Image = 2,
     Audio = 3,
     Video = 4,
-    /// Noyau sémantique (graphe, vecteurs, recettes).
+    /// Structured data with application-defined semantics.
     Semantic = 5,
     Data = 6,
 }
@@ -53,7 +93,7 @@ impl MediaKind {
     }
 }
 
-/// Identifiants de format (champ `codec`, extensible : toute valeur est acceptée).
+/// Format identifiers for the `codec` field. The field is open-ended: any value is accepted.
 pub mod codec {
     pub const RAW: u16 = 0;
     pub const UTF8: u16 = 1;
@@ -73,7 +113,7 @@ pub mod codec {
     pub const PDF: u16 = 64;
 }
 
-/// Déduit (famille, format) à partir de l'extension d'un fichier.
+/// Derives the media kind and codec id from a file extension.
 pub fn detect_from_extension(ext: &str) -> (MediaKind, u16) {
     match ext.to_ascii_lowercase().as_str() {
         "txt" | "md" => (MediaKind::Text, codec::UTF8),
@@ -101,50 +141,155 @@ pub enum ContainerError {
     BadMagic,
     UnsupportedVersion(u16),
     BigEndianFlag,
+    Unsupported(&'static str),
+    InvalidGroupSize(u8),
     HeaderCrc,
     OutOfBounds(&'static str),
     Misaligned(&'static str),
+    Unordered(&'static str),
     UnknownKind(u16),
+    UnknownSection(u16),
+    InvalidSection { index: usize, reason: &'static str },
+    InvalidIndex(&'static str),
     InvalidName,
-    PayloadCrc { index: usize },
+    PayloadHash { index: usize },
+    InvalidRecord { table: &'static str, index: usize, reason: &'static str },
 }
 
 impl fmt::Display for ContainerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::TooSmall => write!(f, "fichier trop court pour un en-tête KOG3"),
-            Self::BadMagic => write!(f, "magic KOG3 absent"),
-            Self::UnsupportedVersion(v) => write!(f, "version KOG3 non supportée : {v}"),
-            Self::BigEndianFlag => write!(f, "le bit big-endian est interdit en KOG3"),
-            Self::HeaderCrc => write!(f, "CRC32C d'en-tête invalide"),
-            Self::OutOfBounds(w) => write!(f, "plage hors limites : {w}"),
-            Self::Misaligned(w) => write!(f, "alignement invalide : {w}"),
-            Self::UnknownKind(k) => write!(f, "famille de média inconnue : {k}"),
-            Self::InvalidName => write!(f, "nom de section invalide (UTF-8 attendu)"),
-            Self::PayloadCrc { index } => write!(f, "CRC32C invalide pour la section {index}"),
+            Self::TooSmall => write!(f, "file too short for a KOG3 header"),
+            Self::BadMagic => write!(f, "KOG3 magic number missing"),
+            Self::UnsupportedVersion(v) => write!(f, "unsupported KOG3 version: {v}"),
+            Self::BigEndianFlag => write!(f, "the big-endian flag is forbidden in KOG3"),
+            Self::Unsupported(what) => write!(f, "unsupported feature: {what}"),
+            Self::InvalidGroupSize(log2) => write!(
+                f,
+                "integrity group size 2^{log2} is outside 2^{}..=2^{}",
+                integrity::MIN_LOG2,
+                integrity::MAX_LOG2
+            ),
+            Self::HeaderCrc => write!(f, "invalid header CRC32C"),
+            Self::OutOfBounds(what) => write!(f, "range out of bounds: {what}"),
+            Self::Misaligned(what) => write!(f, "invalid alignment: {what}"),
+            Self::Unordered(what) => write!(f, "table offsets out of order at {what}"),
+            Self::UnknownKind(k) => write!(f, "unknown media kind: {k}"),
+            Self::UnknownSection(id) => write!(f, "unknown section id: {id}"),
+            Self::InvalidSection { index, reason } => {
+                write!(f, "invalid section {index}: {reason}")
+            }
+            Self::InvalidIndex(what) => write!(f, "invalid index: {what}"),
+            Self::InvalidName => write!(f, "invalid section name (UTF-8 expected)"),
+            Self::PayloadHash { index } => write!(f, "BLAKE3 tree mismatch for section {index}"),
+            Self::InvalidRecord { table, index, reason } => {
+                write!(f, "invalid {table} record {index}: {reason}")
+            }
         }
     }
 }
 
 impl std::error::Error for ContainerError {}
 
-/// Section à écrire.
-#[derive(Debug, Clone)]
-pub struct SectionInput {
-    pub name: String,
+/// A media section, borrowed from the file buffer.
+#[derive(Debug, Clone, Copy)]
+pub struct Section<'a> {
+    pub name: &'a str,
     pub kind: MediaKind,
     pub codec: u16,
-    pub data: Vec<u8>,
+    /// BLAKE3 hash of the payload. Equal to `blake3::hash(data)`.
+    pub root: [u8; 32],
+    pub data: &'a [u8],
+    /// Integrity tree nodes for `data` (64 bytes each, pre-order).
+    pub outboard: &'a [u8],
+    group_log2: u8,
 }
 
-/// Construit un conteneur KOG3.
-#[derive(Debug, Default)]
+impl Section<'_> {
+    /// Size of one integrity group in bytes. The last group may be shorter.
+    pub fn group_size(&self) -> usize {
+        1 << self.group_log2
+    }
+
+    /// Checks group `index` given its bytes. Only this group and the outboard are needed,
+    /// not the rest of the payload.
+    pub fn verify_group(&self, index: usize, group: &[u8]) -> bool {
+        integrity::verify_group(
+            &self.root,
+            self.data.len(),
+            self.group_log2,
+            self.outboard,
+            index,
+            group,
+        )
+    }
+}
+
+/// A validated container, borrowing from the source buffer.
+#[derive(Debug)]
+pub struct Container<'a> {
+    sections: Vec<Section<'a>>,
+    group_log2: u8,
+    nodes: &'a [u8],
+    vectors: &'a [u8],
+    edges: &'a [u8],
+    changes: &'a [u8],
+    form_slots: &'a [u8],
+}
+
+#[derive(Debug)]
+struct SectionInput {
+    name: String,
+    kind: MediaKind,
+    codec: u16,
+    data: Vec<u8>,
+}
+
+/// Section directory entry. Offsets are absolute.
+struct DirEntry {
+    section_id: u16,
+    elem_size: u16,
+    offset: usize,
+    len: usize,
+    elem_count: u64,
+}
+
+impl DirEntry {
+    fn encode(&self) -> [u8; DIR_ENTRY_LEN] {
+        let mut b = [0u8; DIR_ENTRY_LEN];
+        b[0..2].copy_from_slice(&self.section_id.to_le_bytes());
+        b[2..4].copy_from_slice(&self.elem_size.to_le_bytes());
+        b[8..16].copy_from_slice(&(self.offset as u64).to_le_bytes());
+        b[16..24].copy_from_slice(&(self.len as u64).to_le_bytes());
+        b[24..32].copy_from_slice(&self.elem_count.to_le_bytes());
+        b
+    }
+}
+
+/// Builds a KOG3 container from media sections and records.
+#[derive(Debug)]
 pub struct ContainerBuilder {
+    group_log2: u8,
     sections: Vec<SectionInput>,
+    nodes: Vec<NodeRecord>,
+    vectors: Vec<VectorRecord>,
+    edges: Vec<EdgeRecord>,
+    changes: Vec<ChangeRecord>,
+    form_slots: Vec<FormSlotRecord>,
 }
 
-fn align_up(n: usize) -> usize {
-    (n + PAYLOAD_ALIGN - 1) & !(PAYLOAD_ALIGN - 1)
+impl Default for ContainerBuilder {
+    fn default() -> Self {
+        Self {
+            group_log2: DEFAULT_GROUP_LOG2,
+            sections: Vec::new(),
+            nodes: Vec::new(),
+            vectors: Vec::new(),
+            edges: Vec::new(),
+            changes: Vec::new(),
+            form_slots: Vec::new(),
+        }
+    }
 }
 
 impl ContainerBuilder {
@@ -152,6 +297,13 @@ impl ContainerBuilder {
         Self::default()
     }
 
+    /// Sets the integrity group size to `2^log2` bytes. Valid values are 10 to 24.
+    pub fn set_group_log2(&mut self, log2: u8) -> &mut Self {
+        self.group_log2 = log2;
+        self
+    }
+
+    /// Adds a media section.
     pub fn add(
         &mut self,
         name: impl Into<String>,
@@ -168,89 +320,225 @@ impl ContainerBuilder {
         self
     }
 
-    pub fn build(&self) -> Vec<u8> {
-        let count = self.sections.len();
-        let dir_off = HEADER_LEN;
-        let names_off = dir_off + count * ENTRY_LEN;
-        let names_len: usize = self.sections.iter().map(|s| s.name.len()).sum();
-        let mut cursor = align_up(names_off + names_len);
-
-        let mut out = vec![0u8; cursor];
-        let mut name_cursor = names_off;
-        let mut entries = Vec::with_capacity(count);
-        for s in &self.sections {
-            let off = cursor;
-            out.resize(off, 0);
-            out.extend_from_slice(&s.data);
-            cursor = align_up(out.len());
-            out.resize(cursor, 0);
-
-            entries.push((off as u64, name_cursor as u32, s));
-            out[name_cursor..name_cursor + s.name.len()].copy_from_slice(s.name.as_bytes());
-            name_cursor += s.name.len();
-        }
-
-        for (i, (off, name_off, s)) in entries.iter().enumerate() {
-            let e = dir_off + i * ENTRY_LEN;
-            out[e..e + 2].copy_from_slice(&(s.kind as u16).to_le_bytes());
-            out[e + 2..e + 4].copy_from_slice(&s.codec.to_le_bytes());
-            out[e + 4..e + 8].copy_from_slice(&crc32c_compute(&s.data).to_le_bytes());
-            out[e + 8..e + 16].copy_from_slice(&off.to_le_bytes());
-            out[e + 16..e + 24].copy_from_slice(&(s.data.len() as u64).to_le_bytes());
-            out[e + 24..e + 28].copy_from_slice(&name_off.to_le_bytes());
-            out[e + 28..e + 32].copy_from_slice(&(s.name.len() as u32).to_le_bytes());
-        }
-
-        // En-tête : magic | version u16 | flags u16 | hash/aead/chunk/rs u8×4 | crc u32
-        //           | off_section_dir u64 | section_count u64 | file_len u64 | réservé
-        out[0..4].copy_from_slice(&KOG3_MAGIC);
-        out[4..6].copy_from_slice(&KOG3_VERSION.to_le_bytes());
-        out[16..24].copy_from_slice(&(dir_off as u64).to_le_bytes());
-        out[24..32].copy_from_slice(&(count as u64).to_le_bytes());
-        let file_len = out.len() as u64;
-        out[32..40].copy_from_slice(&file_len.to_le_bytes());
-        let crc = header_crc(&out[..HEADER_LEN]);
-        out[12..16].copy_from_slice(&crc.to_le_bytes());
-        out
+    /// Adds a node and returns its index.
+    pub fn add_node(&mut self, node: NodeRecord) -> u32 {
+        push(&mut self.nodes, node)
     }
+
+    /// Adds a vector and returns its index.
+    pub fn add_vector(&mut self, vector: VectorRecord) -> u32 {
+        push(&mut self.vectors, vector)
+    }
+
+    /// Adds an edge and returns its index.
+    pub fn add_edge(&mut self, edge: EdgeRecord) -> u32 {
+        push(&mut self.edges, edge)
+    }
+
+    /// Adds a change-log entry and returns its index.
+    pub fn add_change(&mut self, change: ChangeRecord) -> u32 {
+        push(&mut self.changes, change)
+    }
+
+    /// Adds a form slot and returns its index.
+    pub fn add_form_slot(&mut self, slot: FormSlotRecord) -> u32 {
+        push(&mut self.form_slots, slot)
+    }
+
+    /// Serializes the container. The output is parsed back before it is returned, so an
+    /// invalid record (for example a `-128` vector component) is reported here.
+    pub fn build(&self) -> Result<Vec<u8>, ContainerError> {
+        if !(integrity::MIN_LOG2..=integrity::MAX_LOG2).contains(&self.group_log2) {
+            return Err(ContainerError::InvalidGroupSize(self.group_log2));
+        }
+        for len in [
+            self.sections.len(),
+            self.nodes.len(),
+            self.vectors.len(),
+            self.edges.len(),
+            self.changes.len(),
+            self.form_slots.len(),
+        ] {
+            u32_of(len)?;
+        }
+
+        let edge_bytes: Vec<u8> = self.edges.iter().flat_map(|e| e.encode()).collect();
+        let form_bytes: Vec<u8> = self.form_slots.iter().flat_map(|f| f.encode()).collect();
+        let node_bytes: Vec<u8> = self.nodes.iter().flat_map(|n| n.encode()).collect();
+        let vector_bytes: Vec<u8> = self.vectors.iter().flat_map(|v| v.encode()).collect();
+        let change_bytes: Vec<u8> = self.changes.iter().flat_map(|c| c.encode()).collect();
+
+        let trees: Vec<integrity::Tree> = self
+            .sections
+            .iter()
+            .map(|s| integrity::build(&s.data, self.group_log2))
+            .collect();
+
+        let has_edges = !self.edges.is_empty();
+        let has_forms = !self.form_slots.is_empty();
+        let n = self.sections.len();
+        let section_count = 2 * n + usize::from(has_edges) + usize::from(has_forms);
+        let off_recipes = HEADER_LEN + section_count * DIR_ENTRY_LEN;
+
+        // Payloads first, then outboards, then edges and form slots. Footer entry i refers
+        // to payload i (directory index i) and its outboard (directory index n + i).
+        let mut payloads = Vec::new();
+        let mut dir = Vec::with_capacity(section_count);
+        for s in &self.sections {
+            dir.push(place(&mut payloads, off_recipes, SECTION_PAYLOAD, 0, 0, &s.data));
+        }
+        for t in &trees {
+            let count = (t.outboard.len() / NODE_LEN) as u64;
+            let elem_size = NODE_LEN as u16;
+            dir.push(place(&mut payloads, off_recipes, SECTION_OUTBOARD, elem_size, count, &t.outboard));
+        }
+        if has_edges {
+            let count = self.edges.len() as u64;
+            dir.push(place(&mut payloads, off_recipes, SECTION_EDGES, EDGE_LEN as u16, count, &edge_bytes));
+        }
+        if has_forms {
+            let count = self.form_slots.len() as u64;
+            dir.push(place(
+                &mut payloads,
+                off_recipes,
+                SECTION_FORM_SLOTS,
+                FORM_SLOT_LEN as u16,
+                count,
+                &form_bytes,
+            ));
+        }
+        pad_to_align(&mut payloads);
+
+        let off_nodes = off_recipes + payloads.len();
+        let off_vectors = off_nodes + node_bytes.len();
+        let off_layers = off_vectors + vector_bytes.len();
+        let off_footer = off_layers + change_bytes.len();
+        let footer = build_footer(&self.sections, &trees)?;
+
+        let mut out = Vec::with_capacity(off_footer + footer.len());
+        out.extend_from_slice(&KOG3_MAGIC);
+        out.extend_from_slice(&KOG3_VERSION.to_le_bytes());
+        out.extend_from_slice(&[0u8; 2]); // flags: none set
+        // hash = BLAKE3, AEAD = none, chunk = group size, erasure = none
+        out.extend_from_slice(&[HASH_BLAKE3, 0, self.group_log2, 0]);
+        out.extend_from_slice(&[0u8; 4]); // header CRC, filled below
+        for off in [HEADER_LEN, off_recipes, off_nodes, off_vectors, off_layers, off_footer] {
+            out.extend_from_slice(&(off as u64).to_le_bytes());
+        }
+        let crc = header_crc(&out);
+        out[12..16].copy_from_slice(&crc.to_le_bytes());
+
+        for entry in &dir {
+            out.extend_from_slice(&entry.encode());
+        }
+        out.extend_from_slice(&payloads);
+        out.extend_from_slice(&node_bytes);
+        out.extend_from_slice(&vector_bytes);
+        out.extend_from_slice(&change_bytes);
+        out.extend_from_slice(&footer);
+
+        Container::parse_checked(&out, false)?;
+        Ok(out)
+    }
+}
+
+fn push<T>(items: &mut Vec<T>, item: T) -> u32 {
+    let index = items.len() as u32;
+    items.push(item);
+    index
+}
+
+fn u32_of(n: usize) -> Result<u32, ContainerError> {
+    u32::try_from(n).map_err(|_| ContainerError::OutOfBounds("table too large"))
+}
+
+fn pad_to_align(v: &mut Vec<u8>) {
+    let rem = v.len() % ALIGN;
+    if rem != 0 {
+        v.resize(v.len() + ALIGN - rem, 0);
+    }
+}
+
+/// Appends `data` to the payload region, returning its directory entry.
+/// `base` is the absolute offset of the payload region.
+fn place(
+    payloads: &mut Vec<u8>,
+    base: usize,
+    section_id: u16,
+    elem_size: u16,
+    elem_count: u64,
+    data: &[u8],
+) -> DirEntry {
+    pad_to_align(payloads);
+    let offset = base + payloads.len();
+    payloads.extend_from_slice(data);
+    DirEntry {
+        section_id,
+        elem_size,
+        offset,
+        len: data.len(),
+        elem_count,
+    }
+}
+
+/// Footer: `u64` media count, one 56-byte index entry per media section, then names.
+/// Entry fields: kind `u16` 0, codec `u16` 2, payload index `u32` 4, outboard index `u32` 8,
+/// name offset `u32` 12, name length `u32` 16, reserved `u32` 20, BLAKE3 root 24..56.
+/// Name offsets are relative to the footer.
+fn build_footer(
+    sections: &[SectionInput],
+    trees: &[integrity::Tree],
+) -> Result<Vec<u8>, ContainerError> {
+    let n = sections.len();
+    let names_start = 8 + FOOTER_ENTRY_LEN * n;
+    let mut entries = Vec::with_capacity(names_start);
+    let mut names = Vec::new();
+    entries.extend_from_slice(&(n as u64).to_le_bytes());
+    for (i, (s, tree)) in sections.iter().zip(trees).enumerate() {
+        let name_off = names_start + names.len();
+        names.extend_from_slice(s.name.as_bytes());
+        entries.extend_from_slice(&(s.kind as u16).to_le_bytes());
+        entries.extend_from_slice(&s.codec.to_le_bytes());
+        entries.extend_from_slice(&u32_of(i)?.to_le_bytes());
+        entries.extend_from_slice(&u32_of(n + i)?.to_le_bytes());
+        entries.extend_from_slice(&u32_of(name_off)?.to_le_bytes());
+        entries.extend_from_slice(&u32_of(s.name.len())?.to_le_bytes());
+        entries.extend_from_slice(&[0u8; 4]);
+        entries.extend_from_slice(&tree.root);
+    }
+    entries.extend_from_slice(&names);
+    pad_to_align(&mut entries);
+    Ok(entries)
 }
 
 fn header_crc(header: &[u8]) -> u32 {
     let mut tmp = [0u8; HEADER_LEN];
     tmp.copy_from_slice(&header[..HEADER_LEN]);
     tmp[12..16].fill(0);
-    crc32c_compute(&tmp)
+    crate::crc::crc32c_compute(&tmp)
 }
 
-fn rd_u16(b: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes(b[at..at + 2].try_into().unwrap())
-}
-fn rd_u32(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
-}
-fn rd_u64(b: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+fn to_usize(v: u64, what: &'static str) -> Result<usize, ContainerError> {
+    usize::try_from(v).map_err(|_| ContainerError::OutOfBounds(what))
 }
 
-/// Vue zéro-copie sur une section.
-#[derive(Debug, Clone, Copy)]
-pub struct Section<'a> {
-    pub name: &'a str,
-    pub kind: MediaKind,
-    pub codec: u16,
-    pub crc32c: u32,
-    pub data: &'a [u8],
-}
-
-/// Conteneur validé, emprunté au buffer source.
-#[derive(Debug)]
-pub struct Container<'a> {
-    sections: Vec<Section<'a>>,
+fn section_slice<'a>(buf: &'a [u8], dir: &[DirEntry], id: u16) -> &'a [u8] {
+    let empty: &'a [u8] = &[];
+    dir.iter()
+        .find(|d| d.section_id == id)
+        .map_or(empty, |d| &buf[d.offset..d.offset + d.len])
 }
 
 impl<'a> Container<'a> {
-    /// Valide toutes les bornes, l'alignement et les CRC avant d'exposer les sections.
+    /// Validates the whole file before exposing any view: header, offsets, alignment,
+    /// directory, footer index, BLAKE3 trees, and record references.
     pub fn parse(buf: &'a [u8]) -> Result<Self, ContainerError> {
+        Self::parse_checked(buf, true)
+    }
+
+    /// Validates the structure of `buf`. With `verify_payloads` false the BLAKE3 trees are not
+    /// recomputed. `build` uses this, because it produced the trees itself.
+    fn parse_checked(buf: &'a [u8], verify_payloads: bool) -> Result<Self, ContainerError> {
         if buf.len() < HEADER_LEN {
             return Err(ContainerError::TooSmall);
         }
@@ -261,68 +549,279 @@ impl<'a> Container<'a> {
         if version != KOG3_VERSION {
             return Err(ContainerError::UnsupportedVersion(version));
         }
-        if rd_u16(buf, 6) & 1 != 0 {
+        let flags = rd_u16(buf, 6);
+        if flags & 1 != 0 {
             return Err(ContainerError::BigEndianFlag);
+        }
+        if flags != 0 {
+            return Err(ContainerError::Unsupported("header flags"));
+        }
+        if buf[8] != HASH_BLAKE3 {
+            return Err(ContainerError::Unsupported("hash algorithm"));
+        }
+        if buf[9] != 0 {
+            return Err(ContainerError::Unsupported("AEAD"));
+        }
+        if buf[11] != 0 {
+            return Err(ContainerError::Unsupported("erasure coding"));
+        }
+        let group_log2 = buf[10];
+        if !(integrity::MIN_LOG2..=integrity::MAX_LOG2).contains(&group_log2) {
+            return Err(ContainerError::InvalidGroupSize(group_log2));
         }
         if rd_u32(buf, 12) != header_crc(&buf[..HEADER_LEN]) {
             return Err(ContainerError::HeaderCrc);
         }
-        if rd_u64(buf, 32) != buf.len() as u64 {
-            return Err(ContainerError::OutOfBounds("file_len"));
+
+        let mut offs = [0usize; 6];
+        for (i, slot) in offs.iter_mut().enumerate() {
+            *slot = to_usize(rd_u64(buf, 16 + 8 * i), TABLE_NAMES[i])?;
+            if *slot % ALIGN != 0 {
+                return Err(ContainerError::Misaligned(TABLE_NAMES[i]));
+            }
+        }
+        if offs[0] < HEADER_LEN {
+            return Err(ContainerError::OutOfBounds("section directory"));
+        }
+        for i in 1..offs.len() {
+            if offs[i] < offs[i - 1] {
+                return Err(ContainerError::Unordered(TABLE_NAMES[i]));
+            }
+        }
+        let [off_dir, off_recipes, off_nodes, off_vectors, off_layers, off_footer] = offs;
+        buf.len()
+            .checked_sub(off_footer)
+            .filter(|&n| n >= 8)
+            .ok_or(ContainerError::OutOfBounds("footer"))?;
+
+        let dir_len = off_recipes - off_dir;
+        if dir_len % DIR_ENTRY_LEN != 0 {
+            return Err(ContainerError::Misaligned("section directory"));
+        }
+        if (off_vectors - off_nodes) % RECORD_NODE_LEN != 0 {
+            return Err(ContainerError::Misaligned("nodes"));
+        }
+        if (off_layers - off_vectors) % VECTOR_LEN != 0 {
+            return Err(ContainerError::Misaligned("vectors"));
+        }
+        if (off_footer - off_layers) % CHANGE_LEN != 0 {
+            return Err(ContainerError::Misaligned("change log"));
         }
 
-        let dir_off = usize::try_from(rd_u64(buf, 16))
-            .map_err(|_| ContainerError::OutOfBounds("off_section_dir"))?;
-        let count = usize::try_from(rd_u64(buf, 24))
-            .map_err(|_| ContainerError::OutOfBounds("section_count"))?;
-        if dir_off < HEADER_LEN || dir_off % PAYLOAD_ALIGN != 0 {
-            return Err(ContainerError::Misaligned("off_section_dir"));
-        }
-        let dir_end = count
-            .checked_mul(ENTRY_LEN)
-            .and_then(|n| n.checked_add(dir_off))
-            .filter(|&e| e <= buf.len())
-            .ok_or(ContainerError::OutOfBounds("section_dir"))?;
-
-        let mut sections = Vec::with_capacity(count);
-        for i in 0..count {
-            let e = dir_off + i * ENTRY_LEN;
-            let raw_kind = rd_u16(buf, e);
-            let kind = MediaKind::from_u16(raw_kind).ok_or(ContainerError::UnknownKind(raw_kind))?;
-            let offset = usize::try_from(rd_u64(buf, e + 8))
-                .map_err(|_| ContainerError::OutOfBounds("offset"))?;
-            let len = usize::try_from(rd_u64(buf, e + 16))
-                .map_err(|_| ContainerError::OutOfBounds("payload"))?;
-            if offset % PAYLOAD_ALIGN != 0 {
-                return Err(ContainerError::Misaligned("payload"));
+        let mut dir = Vec::with_capacity(dir_len / DIR_ENTRY_LEN);
+        for i in 0..dir_len / DIR_ENTRY_LEN {
+            let e = off_dir + i * DIR_ENTRY_LEN;
+            let invalid = |reason: &'static str| ContainerError::InvalidSection { index: i, reason };
+            let section_id = rd_u16(buf, e);
+            let elem_size = rd_u16(buf, e + 2);
+            if rd_u32(buf, e + 4) != 0 {
+                return Err(invalid("section flags must be zero"));
+            }
+            let expected_elem_size = match section_id {
+                SECTION_PAYLOAD => 0,
+                SECTION_OUTBOARD => NODE_LEN as u16,
+                SECTION_EDGES => EDGE_LEN as u16,
+                SECTION_FORM_SLOTS => FORM_SLOT_LEN as u16,
+                other => return Err(ContainerError::UnknownSection(other)),
+            };
+            if elem_size != expected_elem_size {
+                return Err(invalid("unexpected element size"));
+            }
+            let offset = to_usize(rd_u64(buf, e + 8), "section payload")?;
+            let byte_len = rd_u64(buf, e + 16);
+            let elem_count = rd_u64(buf, e + 24);
+            if elem_size == 0 {
+                if elem_count != 0 {
+                    return Err(invalid("opaque section must have zero elements"));
+                }
+            } else if u64::from(elem_size).checked_mul(elem_count) != Some(byte_len) {
+                return Err(invalid("element count does not match byte length"));
+            }
+            let len = to_usize(byte_len, "section payload")?;
+            if offset % ALIGN != 0 {
+                return Err(ContainerError::Misaligned("section payload"));
             }
             let end = offset
                 .checked_add(len)
-                .filter(|&x| x <= buf.len() && offset >= dir_end)
-                .ok_or(ContainerError::OutOfBounds("payload"))?;
-            let name_off = rd_u32(buf, e + 24) as usize;
-            let name_len = rd_u32(buf, e + 28) as usize;
+                .ok_or(ContainerError::OutOfBounds("section payload"))?;
+            if offset < off_recipes || end > off_nodes {
+                return Err(ContainerError::OutOfBounds("section payload"));
+            }
+            dir.push(DirEntry {
+                section_id,
+                elem_size,
+                offset,
+                len,
+                elem_count,
+            });
+        }
+        let count_of = |id: u16| dir.iter().filter(|d| d.section_id == id).count();
+        if count_of(SECTION_EDGES) > 1 {
+            return Err(ContainerError::InvalidIndex("more than one edge section"));
+        }
+        if count_of(SECTION_FORM_SLOTS) > 1 {
+            return Err(ContainerError::InvalidIndex("more than one form slot section"));
+        }
+        let payload_count = count_of(SECTION_PAYLOAD);
+        if count_of(SECTION_OUTBOARD) != payload_count {
+            return Err(ContainerError::InvalidIndex("outboard sections do not match payloads"));
+        }
+
+        let footer: &'a [u8] = &buf[off_footer..];
+        let count = to_usize(rd_u64(footer, 0), "footer index")?;
+        let names_start = count
+            .checked_mul(FOOTER_ENTRY_LEN)
+            .and_then(|n| n.checked_add(8))
+            .filter(|&n| n <= footer.len())
+            .ok_or(ContainerError::OutOfBounds("footer index"))?;
+        if count != payload_count {
+            return Err(ContainerError::InvalidIndex("footer entry count"));
+        }
+
+        let mut seen_payload = vec![false; dir.len()];
+        let mut seen_outboard = vec![false; dir.len()];
+        let mut names_end = names_start;
+        let mut sections = Vec::with_capacity(count);
+        for j in 0..count {
+            let e = 8 + j * FOOTER_ENTRY_LEN;
+            let kind_raw = rd_u16(footer, e);
+            let kind = MediaKind::from_u16(kind_raw).ok_or(ContainerError::UnknownKind(kind_raw))?;
+            let codec = rd_u16(footer, e + 2);
+            let payload_idx = rd_u32(footer, e + 4) as usize;
+            let outboard_idx = rd_u32(footer, e + 8) as usize;
+            let name_off = rd_u32(footer, e + 12) as usize;
+            let name_len = rd_u32(footer, e + 16) as usize;
+            if rd_u32(footer, e + 20) != 0 {
+                return Err(ContainerError::InvalidIndex("footer reserved field"));
+            }
+            let mut root = [0u8; 32];
+            root.copy_from_slice(&footer[e + 24..e + 56]);
+
+            let payload = dir
+                .get(payload_idx)
+                .filter(|d| d.section_id == SECTION_PAYLOAD)
+                .ok_or(ContainerError::InvalidIndex("footer payload index"))?;
+            let outboard_entry = dir
+                .get(outboard_idx)
+                .filter(|d| d.section_id == SECTION_OUTBOARD)
+                .ok_or(ContainerError::InvalidIndex("footer outboard index"))?;
+            if std::mem::replace(&mut seen_payload[payload_idx], true) {
+                return Err(ContainerError::InvalidIndex("duplicate footer entry"));
+            }
+            if std::mem::replace(&mut seen_outboard[outboard_idx], true) {
+                return Err(ContainerError::InvalidIndex("outboard used twice"));
+            }
+            if outboard_entry.elem_count != integrity::node_count(payload.len, group_log2) as u64 {
+                return Err(ContainerError::InvalidSection {
+                    index: outboard_idx,
+                    reason: "outboard size does not match payload",
+                });
+            }
+
             let name_end = name_off
                 .checked_add(name_len)
-                .filter(|&x| x <= buf.len() && name_off >= dir_end)
+                .filter(|&end| end <= footer.len() && name_off >= names_start)
                 .ok_or(ContainerError::OutOfBounds("name"))?;
-            let name = std::str::from_utf8(&buf[name_off..name_end])
+            names_end = names_end.max(name_end);
+            let name = std::str::from_utf8(&footer[name_off..name_end])
                 .map_err(|_| ContainerError::InvalidName)?;
 
-            let data = &buf[offset..end];
-            let crc32c = rd_u32(buf, e + 4);
-            if crc32c_compute(data) != crc32c {
-                return Err(ContainerError::PayloadCrc { index: i });
+            let data = &buf[payload.offset..payload.offset + payload.len];
+            let outboard = &buf[outboard_entry.offset..outboard_entry.offset + outboard_entry.len];
+            if verify_payloads && !integrity::verify(data, outboard, &root, group_log2) {
+                return Err(ContainerError::PayloadHash { index: j });
             }
             sections.push(Section {
                 name,
                 kind,
-                codec: rd_u16(buf, e + 2),
-                crc32c,
+                codec,
+                root,
                 data,
+                outboard,
+                group_log2,
             });
         }
-        Ok(Self { sections })
+        // The footer ends with its names plus zero padding. Anything else is rejected, since
+        // the header does not store the file length.
+        let tail = &footer[names_end..];
+        if tail.len() >= ALIGN || tail.iter().any(|&b| b != 0) {
+            return Err(ContainerError::InvalidIndex("footer trailing data"));
+        }
+
+        let nodes = &buf[off_nodes..off_vectors];
+        let vectors = &buf[off_vectors..off_layers];
+        let changes = &buf[off_layers..off_footer];
+        let edges = section_slice(buf, &dir, SECTION_EDGES);
+        let form_slots = section_slice(buf, &dir, SECTION_FORM_SLOTS);
+
+        let node_count = nodes.len() / RECORD_NODE_LEN;
+        let vector_count = vectors.len() / VECTOR_LEN;
+        let edge_count = edges.len() / EDGE_LEN;
+
+        for (i, bytes) in records::<RECORD_NODE_LEN>(nodes).enumerate() {
+            if NodeView::from_bytes(bytes).vector_idx() as usize >= vector_count {
+                return Err(ContainerError::InvalidRecord {
+                    table: "node",
+                    index: i,
+                    reason: "vector index out of range",
+                });
+            }
+        }
+        for (i, bytes) in records::<VECTOR_LEN>(vectors).enumerate() {
+            let v = VectorView::from_bytes(bytes);
+            if v.components().contains(&-128) {
+                return Err(ContainerError::InvalidRecord {
+                    table: "vector",
+                    index: i,
+                    reason: "component -128 is forbidden",
+                });
+            }
+            let end = v.edge_head() as usize + v.edge_count() as usize;
+            if v.edge_count() > 0 && end > edge_count {
+                return Err(ContainerError::InvalidRecord {
+                    table: "vector",
+                    index: i,
+                    reason: "edge range out of bounds",
+                });
+            }
+        }
+        for (i, bytes) in records::<EDGE_LEN>(edges).enumerate() {
+            if EdgeView::from_bytes(bytes).target_idx() as usize >= node_count {
+                return Err(ContainerError::InvalidRecord {
+                    table: "edge",
+                    index: i,
+                    reason: "target node out of range",
+                });
+            }
+        }
+        for (i, bytes) in records::<CHANGE_LEN>(changes).enumerate() {
+            if !ChangeView::from_bytes(bytes).reserved_is_zero() {
+                return Err(ContainerError::InvalidRecord {
+                    table: "change",
+                    index: i,
+                    reason: "reserved bytes must be zero",
+                });
+            }
+        }
+        for (i, bytes) in records::<FORM_SLOT_LEN>(form_slots).enumerate() {
+            if FormSlotView::from_bytes(bytes).target_node_idx() as usize >= node_count {
+                return Err(ContainerError::InvalidRecord {
+                    table: "form slot",
+                    index: i,
+                    reason: "target node out of range",
+                });
+            }
+        }
+
+        Ok(Self {
+            sections,
+            group_log2,
+            nodes,
+            vectors,
+            edges,
+            changes,
+            form_slots,
+        })
     }
 
     pub fn sections(&self) -> &[Section<'a>] {
@@ -332,9 +831,39 @@ impl<'a> Container<'a> {
     pub fn get(&self, name: &str) -> Option<&Section<'a>> {
         self.sections.iter().find(|s| s.name == name)
     }
+
+    /// Integrity group size of every payload, in bytes.
+    pub fn group_size(&self) -> usize {
+        1 << self.group_log2
+    }
+
+    pub fn nodes(&self) -> impl Iterator<Item = NodeView<'a>> + 'a {
+        let bytes: &'a [u8] = self.nodes;
+        records::<RECORD_NODE_LEN>(bytes).map(NodeView::from_bytes)
+    }
+
+    pub fn vectors(&self) -> impl Iterator<Item = VectorView<'a>> + 'a {
+        let bytes: &'a [u8] = self.vectors;
+        records::<VECTOR_LEN>(bytes).map(VectorView::from_bytes)
+    }
+
+    pub fn edges(&self) -> impl Iterator<Item = EdgeView<'a>> + 'a {
+        let bytes: &'a [u8] = self.edges;
+        records::<EDGE_LEN>(bytes).map(EdgeView::from_bytes)
+    }
+
+    pub fn changes(&self) -> impl Iterator<Item = ChangeView<'a>> + 'a {
+        let bytes: &'a [u8] = self.changes;
+        records::<CHANGE_LEN>(bytes).map(ChangeView::from_bytes)
+    }
+
+    pub fn form_slots(&self) -> impl Iterator<Item = FormSlotView<'a>> + 'a {
+        let bytes: &'a [u8] = self.form_slots;
+        records::<FORM_SLOT_LEN>(bytes).map(FormSlotView::from_bytes)
+    }
 }
 
-/// Vrai si le buffer commence par le magic KOG3.
+/// Returns true if the buffer starts with the KOG3 magic.
 pub fn is_container(buf: &[u8]) -> bool {
     buf.len() >= 4 && buf[0..4] == KOG3_MAGIC
 }
@@ -343,53 +872,220 @@ pub fn is_container(buf: &[u8]) -> bool {
 mod tests {
     use super::*;
 
-    fn sample() -> Vec<u8> {
+    fn node(node_id: u64, vector_idx: u32) -> NodeRecord {
+        NodeRecord {
+            node_id,
+            content_hash: [node_id as u8; 32],
+            parent_id: 0,
+            kind: 2,
+            side_flags: 1,
+            projection_mask: 0b101,
+            crdt_flags: 3,
+            recipe_idx: 7,
+            vector_idx,
+            layer_epoch: 4,
+        }
+    }
+
+    fn vector(edge_head: u32, edge_count: u16) -> VectorRecord {
+        VectorRecord {
+            components: [-127, 127, 0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7],
+            edge_head,
+            edge_count,
+            norm_sq: 42,
+            confidence: 900,
+            activation: 10,
+            decay: 20,
+            score: 49_152,
+        }
+    }
+
+    fn sample_bytes() -> Vec<u8> {
         let mut b = ContainerBuilder::new();
-        b.add("intro.txt", MediaKind::Text, codec::UTF8, "Bonjour")
-            .add("cover.png", MediaKind::Image, codec::PNG, vec![0x89, b'P', b'N', b'G', 1, 2, 3])
-            .add("voix.wav", MediaKind::Audio, codec::WAV, vec![7u8; 1001]);
-        b.build()
+        b.add("a.txt", MediaKind::Text, codec::UTF8, "payload");
+        b.build().unwrap()
     }
 
-    #[test]
-    fn roundtrip_preserves_media() {
-        let bytes = sample();
-        let c = Container::parse(&bytes).unwrap();
-        assert_eq!(c.sections().len(), 3);
-        assert_eq!(c.get("intro.txt").unwrap().data, b"Bonjour");
-        let wav = c.get("voix.wav").unwrap();
-        assert_eq!((wav.kind, wav.codec, wav.data.len()), (MediaKind::Audio, codec::WAV, 1001));
-        assert_eq!(bytes.len() % 8, 0);
-    }
-
-    #[test]
-    fn rejects_corruption_and_truncation() {
-        let bytes = sample();
-        assert_eq!(Container::parse(&bytes[..10]).unwrap_err(), ContainerError::TooSmall);
-        assert_eq!(Container::parse(&bytes[..bytes.len() - 8]).unwrap_err(), ContainerError::OutOfBounds("file_len"));
-
-        let mut bad = bytes.clone();
-        let last = bad.len() - 16;
-        bad[last] ^= 0xFF;
-        assert!(matches!(Container::parse(&bad), Err(ContainerError::PayloadCrc { .. })));
-
-        let mut bad = bytes.clone();
-        bad[20] ^= 1;
-        assert_eq!(Container::parse(&bad).unwrap_err(), ContainerError::HeaderCrc);
-    }
-
-    #[test]
-    fn rejects_out_of_range_section() {
-        let mut bytes = sample();
-        bytes[HEADER_LEN + 16..HEADER_LEN + 24].copy_from_slice(&u64::MAX.to_le_bytes());
+    fn refresh_header_crc(bytes: &mut [u8]) {
         let crc = header_crc(&bytes[..HEADER_LEN]);
         bytes[12..16].copy_from_slice(&crc.to_le_bytes());
-        assert_eq!(Container::parse(&bytes).unwrap_err(), ContainerError::OutOfBounds("payload"));
+    }
+
+    fn dir_offset(bytes: &[u8], entry: usize) -> usize {
+        rd_u64(bytes, HEADER_LEN + entry * DIR_ENTRY_LEN + 8) as usize
+    }
+
+    #[test]
+    fn roundtrip_sections_and_records() {
+        let mut b = ContainerBuilder::new();
+        b.add("intro.txt", MediaKind::Text, codec::UTF8, "Hello");
+        b.add("cover.png", MediaKind::Image, codec::PNG, vec![0x89, b'P', b'N', b'G', 1]);
+        let v0 = b.add_vector(vector(0, 2));
+        let n0 = b.add_node(NodeRecord { vector_idx: v0, ..node(1, 0) });
+        let n1 = b.add_node(node(2, v0));
+        b.add_edge(EdgeRecord { target_idx: n1, rel_type: 1, polarity: 0, weight: -5, causal_epoch: 9, flags_or_delta: 0 });
+        b.add_edge(EdgeRecord { target_idx: n0, rel_type: 2, polarity: 1, weight: 7, causal_epoch: 10, flags_or_delta: 3 });
+        b.add_change(ChangeRecord { epoch_id: 5, prev_layer_hash: [9; 32], author_hlc: 77, delta_recipe_idx: 1, target_node_idx: n1, payload_len: 12, op_type: 2, crdt_merge_rule: 1 });
+        b.add_form_slot(FormSlotRecord { current_value_offset: 16, slot_id: 3, target_node_idx: n0, validation_mask: 1, label_dict_ref: 2, schema_hash_prefix: 0xABCD, min_chars: 72, field_type: 1, crdt_rule: 2 });
+        let bytes = b.build().unwrap();
+
+        let c = Container::parse(&bytes).unwrap();
+        assert_eq!(c.sections().len(), 2);
+        assert_eq!(c.get("intro.txt").unwrap().data, b"Hello");
+        assert_eq!(c.get("intro.txt").unwrap().root, *blake3::hash(b"Hello").as_bytes());
+        assert_eq!(c.get("cover.png").unwrap().kind, MediaKind::Image);
+
+        let nodes: Vec<_> = c.nodes().collect();
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[1].node_id(), 2);
+        assert_eq!(nodes[1].content_hash(), &[2u8; 32]);
+        assert_eq!(nodes[0].vector_idx(), v0);
+
+        let v = c.vectors().next().unwrap();
+        assert_eq!(v.components()[0], -127);
+        assert_eq!(v.edge_count(), 2);
+
+        let edges: Vec<_> = c.edges().collect();
+        assert_eq!(edges[0].weight(), -5);
+        assert_eq!(edges[1].flags_or_delta(), 3);
+
+        let change = c.changes().next().unwrap();
+        assert_eq!(change.author_hlc(), 77);
+        assert_eq!(change.payload_len(), 12);
+
+        let slot = c.form_slots().next().unwrap();
+        assert_eq!(slot.min_chars(), 72);
+        assert_eq!(slot.schema_hash_prefix(), 0xABCD);
+    }
+
+    #[test]
+    fn multi_group_payload_verifies_group_by_group() {
+        let data: Vec<u8> = (0..3 * 1024 + 500).map(|i| (i * 31 % 251) as u8).collect();
+        let mut b = ContainerBuilder::new();
+        b.set_group_log2(10).add("big.bin", MediaKind::Data, codec::RAW, data.clone());
+        let bytes = b.build().unwrap();
+        let c = Container::parse(&bytes).unwrap();
+        let section = c.get("big.bin").unwrap();
+        assert_eq!(c.group_size(), 1024);
+        assert!(!section.outboard.is_empty());
+        for (i, group) in data.chunks(1024).enumerate() {
+            assert!(section.verify_group(i, group), "group {i}");
+        }
+        let mut tampered = data[..1024].to_vec();
+        tampered[7] ^= 0x40;
+        assert!(!section.verify_group(0, &tampered));
     }
 
     #[test]
     fn empty_container_is_valid() {
-        let bytes = ContainerBuilder::new().build();
-        assert!(Container::parse(&bytes).unwrap().sections().is_empty());
+        let bytes = ContainerBuilder::new().build().unwrap();
+        let c = Container::parse(&bytes).unwrap();
+        assert!(c.sections().is_empty());
+        assert_eq!(c.nodes().count(), 0);
+    }
+
+    #[test]
+    fn rejects_invalid_group_size() {
+        let mut b = ContainerBuilder::new();
+        b.set_group_log2(9);
+        assert_eq!(b.build().unwrap_err(), ContainerError::InvalidGroupSize(9));
+    }
+
+    #[test]
+    fn rejects_vector_component_minus_128() {
+        let mut b = ContainerBuilder::new();
+        let mut v = vector(0, 0);
+        v.components[3] = -128;
+        b.add_vector(v);
+        assert!(matches!(
+            b.build(),
+            Err(ContainerError::InvalidRecord { table: "vector", index: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_edge_range_past_end() {
+        let mut b = ContainerBuilder::new();
+        b.add_vector(vector(0, 3));
+        assert!(matches!(
+            b.build(),
+            Err(ContainerError::InvalidRecord { table: "vector", index: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_corrupted_header_and_payload() {
+        let bytes = sample_bytes();
+        let mut bad = bytes.clone();
+        bad[20] ^= 1;
+        assert_eq!(Container::parse(&bad).unwrap_err(), ContainerError::HeaderCrc);
+
+        let mut bad = bytes.clone();
+        bad[dir_offset(&bytes, 0)] ^= 0xFF;
+        assert_eq!(Container::parse(&bad).unwrap_err(), ContainerError::PayloadHash { index: 0 });
+    }
+
+    #[test]
+    fn rejects_tampered_outboard() {
+        let mut b = ContainerBuilder::new();
+        b.set_group_log2(10).add("big.bin", MediaKind::Data, codec::RAW, vec![7u8; 4096]);
+        let bytes = b.build().unwrap();
+        let outboard_at = dir_offset(&bytes, 1);
+        let mut bad = bytes.clone();
+        bad[outboard_at + 5] ^= 1;
+        assert_eq!(Container::parse(&bad).unwrap_err(), ContainerError::PayloadHash { index: 0 });
+    }
+
+    #[test]
+    fn rejects_unknown_section_id_and_truncation() {
+        let mut bad = sample_bytes();
+        bad[HEADER_LEN] = 9;
+        assert_eq!(Container::parse(&bad).unwrap_err(), ContainerError::UnknownSection(9));
+
+        let bytes = sample_bytes();
+        assert_eq!(Container::parse(&bytes[..10]).unwrap_err(), ContainerError::TooSmall);
+        assert!(matches!(
+            Container::parse(&bytes[..bytes.len() - 8]),
+            Err(ContainerError::OutOfBounds(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_trailing_bytes_after_footer() {
+        let mut bytes = sample_bytes();
+        bytes.push(1);
+        assert_eq!(
+            Container::parse(&bytes).unwrap_err(),
+            ContainerError::InvalidIndex("footer trailing data")
+        );
+    }
+
+    #[test]
+    fn rejects_payload_offset_outside_region() {
+        let mut bad = sample_bytes();
+        bad[HEADER_LEN + 8..HEADER_LEN + 16].copy_from_slice(&0x0100_0000u64.to_le_bytes());
+        refresh_header_crc(&mut bad);
+        assert_eq!(
+            Container::parse(&bad).unwrap_err(),
+            ContainerError::OutOfBounds("section payload")
+        );
+
+        let mut bad = sample_bytes();
+        bad[HEADER_LEN + 8..HEADER_LEN + 16].copy_from_slice(&3u64.to_le_bytes());
+        assert_eq!(
+            Container::parse(&bad).unwrap_err(),
+            ContainerError::Misaligned("section payload")
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_hash_algorithm() {
+        let mut bad = sample_bytes();
+        bad[8] = 1;
+        refresh_header_crc(&mut bad);
+        assert_eq!(
+            Container::parse(&bad).unwrap_err(),
+            ContainerError::Unsupported("hash algorithm")
+        );
     }
 }

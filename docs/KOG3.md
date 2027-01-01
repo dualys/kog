@@ -1,0 +1,166 @@
+# KOG3 container
+
+**Status:** implemented in `src/container.rs`, `src/records.rs` and `src/integrity.rs`.
+Profile-neutral: the format stores bytes, typed records and references. It gives no application
+meaning to fields. Meanings (for example Yin/Yang, geometric kinds, resonance thresholds) belong
+to profiles, which must not change layouts or validation rules.
+
+Source: the "Spécification KOG3" design note. Where the note is silent, the decisions are
+marked **(decided)**.
+
+## Conventions
+
+- All offsets are absolute byte offsets from the start of the file.
+- All integers are little-endian. No field is padded implicitly.
+- Payloads and table regions start on 8-byte boundaries.
+
+## Layout
+
+| Region | Range | Content |
+|---|---|---|
+| Header | `[0, 64)` | `KogHeaderV3` |
+| Section directory | `[off_section_dir, off_recipes)` | `DirEntry` × n, 32 bytes each |
+| Payloads | `[off_recipes, off_nodes)` | Media payloads and integrity outboards, each 8-byte aligned **(decided)** |
+| Nodes | `[off_nodes, off_vectors)` | `NodeRecord` × n, 64 bytes |
+| Vectors | `[off_vectors, off_layers_forms)` | `VectorRecord` × n, 32 bytes |
+| Change log | `[off_layers_forms, off_footer)` | `ChangeRecord` × n, 64 bytes |
+| Footer | `[off_footer, file_len)` | Media index with BLAKE3 roots, then names, then zero padding |
+
+The record count of each fixed table is `region_length / record_size`.
+
+## Header (64 bytes)
+
+| Offset | Size | Field | Value |
+|---|---|---|---|
+| 0 | 4 | `magic` | `"KOG3"` |
+| 4 | 2 | `version` | `1`. The note does not define major/minor encoding **(decided)** |
+| 6 | 2 | `flags` | `0`. Bit 0 set → `BigEndianFlag`. Other bits → `Unsupported` |
+| 8 | 1 | `hash_algo` | `0` = BLAKE3. Other values → `Unsupported` |
+| 9 | 1 | `aead_algo` | `0` (not implemented yet). Other values → `Unsupported` |
+| 10 | 1 | `chunk` | Integrity group size as log2 of bytes, `10..=24`. Default `14` (16 KiB). Other values → `InvalidGroupSize` |
+| 11 | 1 | `rs_k_d` | `0` (not implemented yet). Other values → `Unsupported` |
+| 12 | 4 | `header_crc` | CRC-32C over the header with these bytes zeroed |
+| 16 | 48 | six `u64` offsets | `off_section_dir`, `off_recipes`, `off_nodes`, `off_vectors`, `off_layers_forms`, `off_footer` |
+
+The header does **not** store the file length. A reader uses the length of the buffer it was
+given **(decided)**.
+
+## Section directory entry (32 bytes)
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 2 | `section_id` |
+| 2 | 2 | `elem_size` |
+| 4 | 4 | `flags`, must be 0 |
+| 8 | 8 | `offset` |
+| 16 | 8 | `byte_len` |
+| 24 | 8 | `elem_count` |
+
+Section IDs:
+
+| ID | Name | `elem_size` | Content |
+|---|---|---|---|
+| 1 | `SECTION_PAYLOAD` | 0 | Media bytes. Described by the footer index |
+| 2 | `SECTION_EDGES` | 16 | `EdgeRecord`s. Vectors index into this table **(decided)** |
+| 3 | `SECTION_FORM_SLOTS` | 32 | `FormSlotRecord`s **(decided)** |
+| 4 | `SECTION_OUTBOARD` | 64 | Integrity tree of one payload, one section per payload **(decided)** |
+
+Directory order: payloads (index `i`), then outboards (index `n + i`), then edges, then form
+slots. At most one edge section and one form-slot section are allowed.
+
+## Footer
+
+| Offset | Size | Content |
+|---|---|---|
+| 0 | 8 | `u64` number of media entries |
+| 8 + 56·i | 56 | Entry i: `kind u16` 0, `codec u16` 2, `payload index u32` 4, `outboard index u32` 8, `name_off u32` 12, `name_len u32` 16, reserved `u32` 20 = 0, BLAKE3 root 24..56 |
+| after entries | — | UTF-8 names. Offsets are relative to the footer |
+
+Each payload and each outboard is referenced by exactly one entry. The footer ends with its
+names plus zero padding shorter than 8 bytes **(decided)**.
+
+## Integrity
+
+The integrity tree is BLAKE3's own tree over fixed-size groups. It follows BLAKE3's split rule,
+so the root equals `blake3::hash(payload)` and any BLAKE3 implementation can check it.
+
+- **Groups.** A payload is split into groups of `2^chunk` bytes. The last group may be shorter.
+  A payload that fits in one group has no outboard, and its root is `blake3::hash(payload)`.
+- **Split.** A span longer than one group is split at `hazmat::left_subtree_len(span)`, the
+  largest power of two that is at least `ceil(span / 2)`. Leaves are subtrees of at most one
+  group. Each leaf is hashed at its byte offset with `set_input_offset`.
+- **Outboard.** Interior nodes are stored in pre-order, 64 bytes each: the chaining values of
+  the left and right children. For `len > group` there are `ceil(len / group) - 1` nodes. The
+  right child of the node at index `p` is at `p + left / group`, and its left child at `p + 1`.
+- **Checking a group.** `verify_group` checks one group with the nodes on its path: `O(log n)`
+  nodes and one group hashed. The rest of the payload is not needed.
+- **Parsing.** `Container::parse` recomputes every tree and compares it with the stored root and
+  outboard, so it reads every payload once. `ContainerBuilder::build` skips this recomputation,
+  because it produced the trees itself.
+
+## Records
+
+**Node (64 bytes).** `node_id u64` 0, `content_hash [u8; 32]` 8, `parent_id u64` 40,
+`kind u8` 48 (0–7), `side_flags u8` 49 (bit 0 = side), `projection_mask u8` 50,
+`crdt_flags u8` 51, `recipe_idx u32` 52, `vector_idx u32` 56, `layer_epoch u32` 60.
+
+**Vector (32 bytes).** `components [i8; 16]` 0 (each in `-127..=127`), `edge_head u32` 16,
+`edge_count u16` 20, `norm_sq u16` 22, `confidence u16` 24, `activation u16` 26,
+`decay u16` 28, `score u16` 30.
+
+**Edge (16 bytes, in `SECTION_EDGES`).** `target_idx u32` 0, `rel_type u8` 4,
+`polarity u8` 5, `weight i16` 6, `causal_epoch u32` 8, `flags_or_delta u32` 12.
+
+**Change (64 bytes).** `epoch_id u64` 0, `prev_layer_hash [u8; 32]` 8, `author_hlc u64` 40,
+`delta_recipe_idx u32` 48, `target_node_idx u32` 52, `payload_len u32` 56, `op_type u8` 60,
+`crdt_merge_rule u8` 61, reserved 62–63 (must be zero). **The note lists these fields but gives
+no widths or offsets; this layout is decided.**
+
+**Form slot (32 bytes, in `SECTION_FORM_SLOTS`).** `current_value_offset u64` 0,
+`slot_id u32` 8, `target_node_idx u32` 12, `validation_mask u32` 16, `label_dict_ref u32` 20,
+`schema_hash_prefix u32` 24, `min_chars u16` 28, `field_type u8` 30, `crdt_rule u8` 31.
+
+## Validation
+
+`Container::parse` rejects the file if any of these hold.
+
+1. Buffer shorter than 64 bytes, or magic or version wrong.
+2. Bit 0 of `flags` set (`BigEndianFlag`), any other flag set, or `hash_algo`, `aead_algo` or
+   `rs_k_d` not supported. `chunk` outside `10..=24`.
+3. Header CRC-32C mismatch.
+4. An offset is unaligned, below 64, out of order, or beyond the buffer.
+5. A region length is not a multiple of its record size.
+6. A directory entry has an unknown `section_id`, a non-zero `flags`, a wrong `elem_size`, or
+   `elem_count × elem_size ≠ byte_len`.
+7. A payload is unaligned, or lies outside `[off_recipes, off_nodes)`.
+8. Outboard sections do not match payload sections one-to-one.
+9. A footer index entry is out of range, duplicated, points to a section of the wrong type, has
+   an outboard whose node count differs from the one the payload length implies, or has invalid
+   UTF-8.
+10. A payload's BLAKE3 tree does not match its stored root and outboard (`PayloadHash`).
+11. Footer entry count ≠ number of payload sections, or trailing data after the names.
+12. Node `vector_idx` out of range; vector component `-128`; vector edge range out of bounds;
+    edge `target_idx` or form-slot `target_node_idx` out of range; change reserved bytes non-zero.
+
+## Not implemented yet
+
+These are described in the design note and are reserved in the header. Setting them is rejected
+until they exist.
+
+- **Authenticated encryption** (AEGIS-256, Ascon-AEAD128, XChaCha20-Poly1305). Nonce construction
+  and key derivation are not specified in the note.
+- **Erasure coding** (Reed-Solomon 6+2).
+- **KPACK recipes.** Recipe indices are stored but not resolved.
+- **CRDT merge semantics.** Change records are stored; merging two files is not implemented.
+
+## Open points from the design note
+
+- `norm_sq` is `u16`, but the exact squared norm of a `[-127, 127]^16` vector reaches 258 064.
+  The scaling rule is not defined.
+- The per-vector adaptive scale `s_i = 127 / max|v_k|` is recommended, but no field stores it.
+- Geometric kinds 1–6 are not named (kind 0 = Point, kind 7 = Tesseract in the note).
+- The `decay` field name is garbled in the source (`decay_taspan_8span_8u_u16`). It is named
+  `decay` here.
+- Version encoding (major/minor) is undefined. Version `1` is used.
+- The note says the header CRC is CRC-32; the existing code uses CRC-32C, and so does this
+  implementation.
