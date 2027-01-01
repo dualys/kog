@@ -188,6 +188,38 @@ until they exist.
 - **Node and vector merge.** Only change logs are merged, by `crdt.rs`. Node and vector tables
   are not merged yet.
 
+## Ideas for later (not normative)
+
+These ideas follow from the current code. None of them changes the format yet.
+
+- **Align erasure shards with integrity groups.** Shards are `ceil(len / 6)` bytes, so a bad
+  group does not map to one shard. If shard size is a multiple of the group size, each group lies
+  in exactly one shard. A group that fails its BLAKE3 check then marks its shard as erased, and
+  `erasure::reconstruct` repairs the file, checked against the root. This turns Reed-Solomon
+  into automatic repair on read.
+- **Stable node identity for merging.** Nodes are addressed by position (`vector_idx`,
+  `target_idx`), so two files cannot merge node tables. Keying nodes by `node_id` and remapping
+  indices on merge would extend `crdt.rs` to nodes and vectors.
+- **Nonces from the tree.** Derive a key per payload from its BLAKE3 root (`derive_key`), and use
+  the group index as nonce. Group nonces then never repeat under one key, and each group's tag
+  can bind to its position in the tree.
+- **Lazy parse for large files.** `parse` currently hashes every payload. Checking the header,
+  directory and footer eagerly and verifying groups when they are read would make opening a
+  large file cost roughly its index size.
+- **Self-describing profiles.** Store the profile identifier as a section, so a file says what
+  its kind and flag bits mean. This also answers the open point on profile identification.
+- **Dedupe by root.** Payload roots are content addresses. Files can share payloads, and sync can
+  skip any payload whose root is already known.
+- **Group-level compression.** A KPACK recipe per integrity group would let a reader decompress
+  only the groups it needs, and keep the tree over compressed or uncompressed bytes as a choice.
+- **Page-aligned payloads.** Aligning payloads to 4096 bytes instead of 8 would let a mapped
+  file hand payloads to SIMD code or DMA without copying.
+- **Tooling.** Add `bundle --erasure` and `--group-size`, a `verify` command, a `repair` command,
+  and a `merge` command for change logs. Add fuzzing of `parse`, and test the tree against the
+  official BLAKE3 test vectors.
+- **Forward compatibility.** Reserve a "critical" bit for section types. Readers that do not know
+  a critical section reject the file, and readers that do not know a non-critical one skip it.
+
 ## Open points from the design note
 
 - `norm_sq` is `u16`, but the exact squared norm of a `[-127, 127]^16` vector reaches 258 064.
