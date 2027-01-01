@@ -155,6 +155,11 @@ identity is the BLAKE3 hash of its 64-byte encoding.
   the core merge. Other values are rejected.
 - Entries are never rewritten or dropped. Last-writer-wins chooses which value a node shows,
   and the log keeps every entry.
+- Two files that share a base can be merged with `merge_files` (`src/merge.rs`) or `kog merge`.
+  Both must have the same media sections, node, vector, edge and form tables, group size and
+  erasure setting. Only their change logs may differ. The output is byte-identical whatever the
+  order of the arguments **(decided)**. Files with different node tables are refused until node
+  merging exists.
 
 ## Validation
 
@@ -218,8 +223,9 @@ These ideas follow from the current code. None of them changes the format yet.
 - **Page-aligned payloads.** Aligning payloads to 4096 bytes instead of 8 would let a mapped
   file hand payloads to SIMD code or DMA without copying.
 - **Tooling.** Done: `bundle --erasure` and `--group-log2`, `verify`, `repair`, and BLAKE3 test
-  vectors in `integrity.rs`. Still open: a `merge` command for change logs, and fuzzing of
-  `open`.
+  vectors in `integrity.rs`, the `merge` command for files that share a base, and a test that
+  truncates and corrupts every byte of a sample container without panicking. Still open:
+  coverage-guided fuzzing of `open` (`cargo-fuzz`).
 - **Forward compatibility.** Reserve a "critical" bit for section types. Readers that do not know
   a critical section reject the file, and readers that do not know a non-critical one skip it.
 

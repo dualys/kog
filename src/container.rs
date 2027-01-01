@@ -1358,6 +1358,38 @@ mod tests {
     }
 
     #[test]
+    fn truncation_and_corruption_never_panic() {
+        let mut b = ContainerBuilder::new();
+        b.set_erasure(true).set_group_log2(10);
+        b.add("a.txt", MediaKind::Text, codec::UTF8, vec![b'x'; 1500]);
+        let v = b.add_vector(vector(0, 0));
+        let n = b.add_node(node(1, v));
+        b.add_form_slot(FormSlotRecord {
+            target_node_idx: n,
+            ..Default::default()
+        });
+        b.add_change(ChangeRecord {
+            crdt_merge_rule: 1,
+            ..Default::default()
+        });
+        let bytes = b.build().unwrap();
+
+        for len in 0..bytes.len() {
+            let _ = Container::open(&bytes[..len]);
+            let _ = Container::parse(&bytes[..len]);
+        }
+        for i in 0..bytes.len() {
+            let mut bad = bytes.clone();
+            bad[i] ^= 0xA5;
+            let _ = Container::open(&bad);
+            let _ = Container::parse(&bad);
+        }
+        for len in 0..HEADER_LEN {
+            assert!(Container::parse(&bytes[..len]).is_err(), "prefix {len}");
+        }
+    }
+
+    #[test]
     fn open_skips_payload_hashes_but_verify_does_not() {
         let bytes = sample_bytes();
         let mut bad = bytes.clone();

@@ -1,5 +1,6 @@
 use clap::{Arg, ArgAction, Command, value_parser};
 use kog::container::{Container, ContainerBuilder, detect_from_extension};
+use kog::merge;
 use kog::repair;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -100,6 +101,21 @@ fn run_repair(file: &Path, output: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn run_merge(left: &Path, right: &Path, output: &Path) -> Result<(), String> {
+    let a = fs::read(left).map_err(|e| format!("Cannot read {}: {e}", left.display()))?;
+    let b = fs::read(right).map_err(|e| format!("Cannot read {}: {e}", right.display()))?;
+    let merged = merge::merge_files(&a, &b).map_err(|e| e.to_string())?;
+    fs::write(output, &merged.bytes)
+        .map_err(|e| format!("Cannot write {}: {e}", output.display()))?;
+    println!(
+        "Merged change logs: {} entries -> {} ({} bytes)",
+        merged.changes,
+        output.display(),
+        merged.bytes.len()
+    );
+    Ok(())
+}
+
 fn hex_prefix(bytes: &[u8], n: usize) -> String {
     bytes.iter().take(n).map(|b| format!("{b:02x}")).collect()
 }
@@ -178,6 +194,19 @@ fn main() {
                 ),
         )
         .subcommand(
+            Command::new("merge")
+                .about("Merge the change logs of two files that share a base")
+                .arg(Arg::new("left").required(true).help("First .kog file"))
+                .arg(Arg::new("right").required(true).help("Second .kog file"))
+                .arg(
+                    Arg::new("output")
+                        .short('o')
+                        .long("output")
+                        .required(true)
+                        .help("Output .kog file path"),
+                ),
+        )
+        .subcommand(
             Command::new("extract")
                 .about("Extract the sections of a KOG3 container into a directory")
                 .arg(Arg::new("file").required(true).help("Path to the KOG3 .kog file"))
@@ -215,6 +244,12 @@ fn main() {
             let file = PathBuf::from(sub.get_one::<String>("file").expect("file required"));
             let output = PathBuf::from(sub.get_one::<String>("output").expect("output required"));
             run_repair(&file, &output)
+        }
+        Some(("merge", sub)) => {
+            let left = PathBuf::from(sub.get_one::<String>("left").expect("left required"));
+            let right = PathBuf::from(sub.get_one::<String>("right").expect("right required"));
+            let output = PathBuf::from(sub.get_one::<String>("output").expect("output required"));
+            run_merge(&left, &right, &output)
         }
         Some(("extract", sub)) => {
             let file = PathBuf::from(sub.get_one::<String>("file").expect("file required"));
