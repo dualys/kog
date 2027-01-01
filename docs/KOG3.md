@@ -120,6 +120,21 @@ no widths or offsets; this layout is decided.**
 `slot_id u32` 8, `target_node_idx u32` 12, `validation_mask u32` 16, `label_dict_ref u32` 20,
 `schema_hash_prefix u32` 24, `min_chars u16` 28, `field_type u8` 30, `crdt_rule u8` 31.
 
+## Change-log merge
+
+`crdt.rs` merges change logs. The state of a log is the set of its entries. An entry's
+identity is the BLAKE3 hash of its 64-byte encoding.
+
+- `merge(a, b)` takes the union, removes duplicates, and sorts by `(epoch_id, author_hlc, hash)`.
+  The union is commutative, associative and idempotent, and the sort key is total, so replicas
+  converge whatever the order of synchronization **(decided)**.
+- `crdt_merge_rule` values **(decided)**: `0` = union, the entry decides nothing by itself;
+  `1` = last-writer-wins per `target_node_idx`, the winner has the greatest `(author_hlc, hash)`
+  among LWW entries for that node; `2` = dialectical validation, profile-defined and rejected by
+  the core merge. Other values are rejected.
+- Entries are never rewritten or dropped. Last-writer-wins chooses which value a node shows,
+  and the log keeps every entry.
+
 ## Validation
 
 `Container::parse` rejects the file if any of these hold.
@@ -151,7 +166,8 @@ until they exist.
   and key derivation are not specified in the note.
 - **Erasure coding** (Reed-Solomon 6+2).
 - **KPACK recipes.** Recipe indices are stored but not resolved.
-- **CRDT merge semantics.** Change records are stored; merging two files is not implemented.
+- **Node and vector merge.** Only change logs are merged, by `crdt.rs`. Node and vector tables
+  are not merged yet.
 
 ## Open points from the design note
 

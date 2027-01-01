@@ -174,11 +174,32 @@ mod tests {
     fn root_matches_blake3_for_many_lengths() {
         for log2 in [10u8, 12] {
             let g = 1usize << log2;
-            for len in [0, 1, 1023, 1024, 1025, g - 1, g, g + 1, 2 * g, 3 * g + 5, 5 * g + 1023, 9 * g + 17] {
+            for len in [
+                0,
+                1,
+                1023,
+                1024,
+                1025,
+                g - 1,
+                g,
+                g + 1,
+                2 * g,
+                3 * g + 5,
+                5 * g + 1023,
+                9 * g + 17,
+            ] {
                 let data = pseudo_random(len, len as u64 + 7);
                 let tree = build(&data, log2);
-                assert_eq!(tree.root, *blake3::hash(&data).as_bytes(), "len {len} log2 {log2}");
-                assert_eq!(tree.outboard.len(), node_count(len, log2) * NODE_LEN, "len {len}");
+                assert_eq!(
+                    tree.root,
+                    *blake3::hash(&data).as_bytes(),
+                    "len {len} log2 {log2}"
+                );
+                assert_eq!(
+                    tree.outboard.len(),
+                    node_count(len, log2) * NODE_LEN,
+                    "len {len}"
+                );
             }
         }
     }
@@ -192,17 +213,30 @@ mod tests {
         let groups = data.len().div_ceil(g);
         for i in 0..groups {
             let chunk = &data[i * g..((i + 1) * g).min(data.len())];
-            assert!(verify_group(&tree.root, data.len(), log2, &tree.outboard, i, chunk), "group {i}");
+            assert!(
+                verify_group(&tree.root, data.len(), log2, &tree.outboard, i, chunk),
+                "group {i}"
+            );
 
             let mut bad = chunk.to_vec();
             bad[0] ^= 1;
-            assert!(!verify_group(&tree.root, data.len(), log2, &tree.outboard, i, &bad), "tampered group {i}");
+            assert!(
+                !verify_group(&tree.root, data.len(), log2, &tree.outboard, i, &bad),
+                "tampered group {i}"
+            );
         }
 
         let mut bad_outboard = tree.outboard.clone();
         bad_outboard[40] ^= 1;
         assert!(!verify(&data, &bad_outboard, &tree.root, log2));
-        assert!(!verify_group(&tree.root, data.len(), log2, &bad_outboard, 0, &data[..g]));
+        assert!(!verify_group(
+            &tree.root,
+            data.len(),
+            log2,
+            &bad_outboard,
+            0,
+            &data[..g]
+        ));
         assert!(verify(&data, &tree.outboard, &tree.root, log2));
     }
 
@@ -211,6 +245,13 @@ mod tests {
         let log2 = 10u8;
         let data = pseudo_random(3000, 9);
         let tree = build(&data, log2);
-        assert!(!verify_group(&tree.root, data.len(), log2, &tree.outboard, 3, &[]));
+        assert!(!verify_group(
+            &tree.root,
+            data.len(),
+            log2,
+            &tree.outboard,
+            3,
+            &[]
+        ));
     }
 }

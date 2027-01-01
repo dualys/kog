@@ -19,8 +19,8 @@
 use crate::integrity::{self, NODE_LEN};
 use crate::records::{
     CHANGE_LEN, ChangeRecord, ChangeView, EDGE_LEN, EdgeRecord, EdgeView, FORM_SLOT_LEN,
-    FormSlotRecord, FormSlotView, NODE_LEN as RECORD_NODE_LEN, NodeRecord, NodeView,
-    VECTOR_LEN, VectorRecord, VectorView, rd_u16, rd_u32, rd_u64, records,
+    FormSlotRecord, FormSlotView, NODE_LEN as RECORD_NODE_LEN, NodeRecord, NodeView, VECTOR_LEN,
+    VectorRecord, VectorView, rd_u16, rd_u32, rd_u64, records,
 };
 use std::fmt;
 
@@ -149,11 +149,20 @@ pub enum ContainerError {
     Unordered(&'static str),
     UnknownKind(u16),
     UnknownSection(u16),
-    InvalidSection { index: usize, reason: &'static str },
+    InvalidSection {
+        index: usize,
+        reason: &'static str,
+    },
     InvalidIndex(&'static str),
     InvalidName,
-    PayloadHash { index: usize },
-    InvalidRecord { table: &'static str, index: usize, reason: &'static str },
+    PayloadHash {
+        index: usize,
+    },
+    InvalidRecord {
+        table: &'static str,
+        index: usize,
+        reason: &'static str,
+    },
 }
 
 impl fmt::Display for ContainerError {
@@ -182,7 +191,11 @@ impl fmt::Display for ContainerError {
             Self::InvalidIndex(what) => write!(f, "invalid index: {what}"),
             Self::InvalidName => write!(f, "invalid section name (UTF-8 expected)"),
             Self::PayloadHash { index } => write!(f, "BLAKE3 tree mismatch for section {index}"),
-            Self::InvalidRecord { table, index, reason } => {
+            Self::InvalidRecord {
+                table,
+                index,
+                reason,
+            } => {
                 write!(f, "invalid {table} record {index}: {reason}")
             }
         }
@@ -385,16 +398,37 @@ impl ContainerBuilder {
         let mut payloads = Vec::new();
         let mut dir = Vec::with_capacity(section_count);
         for s in &self.sections {
-            dir.push(place(&mut payloads, off_recipes, SECTION_PAYLOAD, 0, 0, &s.data));
+            dir.push(place(
+                &mut payloads,
+                off_recipes,
+                SECTION_PAYLOAD,
+                0,
+                0,
+                &s.data,
+            ));
         }
         for t in &trees {
             let count = (t.outboard.len() / NODE_LEN) as u64;
             let elem_size = NODE_LEN as u16;
-            dir.push(place(&mut payloads, off_recipes, SECTION_OUTBOARD, elem_size, count, &t.outboard));
+            dir.push(place(
+                &mut payloads,
+                off_recipes,
+                SECTION_OUTBOARD,
+                elem_size,
+                count,
+                &t.outboard,
+            ));
         }
         if has_edges {
             let count = self.edges.len() as u64;
-            dir.push(place(&mut payloads, off_recipes, SECTION_EDGES, EDGE_LEN as u16, count, &edge_bytes));
+            dir.push(place(
+                &mut payloads,
+                off_recipes,
+                SECTION_EDGES,
+                EDGE_LEN as u16,
+                count,
+                &edge_bytes,
+            ));
         }
         if has_forms {
             let count = self.form_slots.len() as u64;
@@ -422,7 +456,14 @@ impl ContainerBuilder {
         // hash = BLAKE3, AEAD = none, chunk = group size, erasure = none
         out.extend_from_slice(&[HASH_BLAKE3, 0, self.group_log2, 0]);
         out.extend_from_slice(&[0u8; 4]); // header CRC, filled below
-        for off in [HEADER_LEN, off_recipes, off_nodes, off_vectors, off_layers, off_footer] {
+        for off in [
+            HEADER_LEN,
+            off_recipes,
+            off_nodes,
+            off_vectors,
+            off_layers,
+            off_footer,
+        ] {
             out.extend_from_slice(&(off as u64).to_le_bytes());
         }
         let crc = header_crc(&out);
@@ -588,7 +629,14 @@ impl<'a> Container<'a> {
                 return Err(ContainerError::Unordered(TABLE_NAMES[i]));
             }
         }
-        let [off_dir, off_recipes, off_nodes, off_vectors, off_layers, off_footer] = offs;
+        let [
+            off_dir,
+            off_recipes,
+            off_nodes,
+            off_vectors,
+            off_layers,
+            off_footer,
+        ] = offs;
         buf.len()
             .checked_sub(off_footer)
             .filter(|&n| n >= 8)
@@ -611,7 +659,8 @@ impl<'a> Container<'a> {
         let mut dir = Vec::with_capacity(dir_len / DIR_ENTRY_LEN);
         for i in 0..dir_len / DIR_ENTRY_LEN {
             let e = off_dir + i * DIR_ENTRY_LEN;
-            let invalid = |reason: &'static str| ContainerError::InvalidSection { index: i, reason };
+            let invalid =
+                |reason: &'static str| ContainerError::InvalidSection { index: i, reason };
             let section_id = rd_u16(buf, e);
             let elem_size = rd_u16(buf, e + 2);
             if rd_u32(buf, e + 4) != 0 {
@@ -660,11 +709,15 @@ impl<'a> Container<'a> {
             return Err(ContainerError::InvalidIndex("more than one edge section"));
         }
         if count_of(SECTION_FORM_SLOTS) > 1 {
-            return Err(ContainerError::InvalidIndex("more than one form slot section"));
+            return Err(ContainerError::InvalidIndex(
+                "more than one form slot section",
+            ));
         }
         let payload_count = count_of(SECTION_PAYLOAD);
         if count_of(SECTION_OUTBOARD) != payload_count {
-            return Err(ContainerError::InvalidIndex("outboard sections do not match payloads"));
+            return Err(ContainerError::InvalidIndex(
+                "outboard sections do not match payloads",
+            ));
         }
 
         let footer: &'a [u8] = &buf[off_footer..];
@@ -685,7 +738,8 @@ impl<'a> Container<'a> {
         for j in 0..count {
             let e = 8 + j * FOOTER_ENTRY_LEN;
             let kind_raw = rd_u16(footer, e);
-            let kind = MediaKind::from_u16(kind_raw).ok_or(ContainerError::UnknownKind(kind_raw))?;
+            let kind =
+                MediaKind::from_u16(kind_raw).ok_or(ContainerError::UnknownKind(kind_raw))?;
             let codec = rd_u16(footer, e + 2);
             let payload_idx = rd_u32(footer, e + 4) as usize;
             let outboard_idx = rd_u32(footer, e + 8) as usize;
@@ -919,20 +973,64 @@ mod tests {
     fn roundtrip_sections_and_records() {
         let mut b = ContainerBuilder::new();
         b.add("intro.txt", MediaKind::Text, codec::UTF8, "Hello");
-        b.add("cover.png", MediaKind::Image, codec::PNG, vec![0x89, b'P', b'N', b'G', 1]);
+        b.add(
+            "cover.png",
+            MediaKind::Image,
+            codec::PNG,
+            vec![0x89, b'P', b'N', b'G', 1],
+        );
         let v0 = b.add_vector(vector(0, 2));
-        let n0 = b.add_node(NodeRecord { vector_idx: v0, ..node(1, 0) });
+        let n0 = b.add_node(NodeRecord {
+            vector_idx: v0,
+            ..node(1, 0)
+        });
         let n1 = b.add_node(node(2, v0));
-        b.add_edge(EdgeRecord { target_idx: n1, rel_type: 1, polarity: 0, weight: -5, causal_epoch: 9, flags_or_delta: 0 });
-        b.add_edge(EdgeRecord { target_idx: n0, rel_type: 2, polarity: 1, weight: 7, causal_epoch: 10, flags_or_delta: 3 });
-        b.add_change(ChangeRecord { epoch_id: 5, prev_layer_hash: [9; 32], author_hlc: 77, delta_recipe_idx: 1, target_node_idx: n1, payload_len: 12, op_type: 2, crdt_merge_rule: 1 });
-        b.add_form_slot(FormSlotRecord { current_value_offset: 16, slot_id: 3, target_node_idx: n0, validation_mask: 1, label_dict_ref: 2, schema_hash_prefix: 0xABCD, min_chars: 72, field_type: 1, crdt_rule: 2 });
+        b.add_edge(EdgeRecord {
+            target_idx: n1,
+            rel_type: 1,
+            polarity: 0,
+            weight: -5,
+            causal_epoch: 9,
+            flags_or_delta: 0,
+        });
+        b.add_edge(EdgeRecord {
+            target_idx: n0,
+            rel_type: 2,
+            polarity: 1,
+            weight: 7,
+            causal_epoch: 10,
+            flags_or_delta: 3,
+        });
+        b.add_change(ChangeRecord {
+            epoch_id: 5,
+            prev_layer_hash: [9; 32],
+            author_hlc: 77,
+            delta_recipe_idx: 1,
+            target_node_idx: n1,
+            payload_len: 12,
+            op_type: 2,
+            crdt_merge_rule: 1,
+        });
+        b.add_form_slot(FormSlotRecord {
+            current_value_offset: 16,
+            slot_id: 3,
+            target_node_idx: n0,
+            validation_mask: 1,
+            label_dict_ref: 2,
+            schema_hash_prefix: 0xABCD,
+            min_chars: 72,
+            field_type: 1,
+            crdt_rule: 2,
+        });
         let bytes = b.build().unwrap();
 
         let c = Container::parse(&bytes).unwrap();
         assert_eq!(c.sections().len(), 2);
         assert_eq!(c.get("intro.txt").unwrap().data, b"Hello");
-        assert_eq!(c.get("intro.txt").unwrap().root, *blake3::hash(b"Hello").as_bytes());
+        assert_eq!(
+            c.get("intro.txt").unwrap().root,
+            *blake3::hash(b"Hello").as_bytes()
+        );
         assert_eq!(c.get("cover.png").unwrap().kind, MediaKind::Image);
 
         let nodes: Vec<_> = c.nodes().collect();
@@ -962,7 +1060,8 @@ mod tests {
     fn multi_group_payload_verifies_group_by_group() {
         let data: Vec<u8> = (0..3 * 1024 + 500).map(|i| (i * 31 % 251) as u8).collect();
         let mut b = ContainerBuilder::new();
-        b.set_group_log2(10).add("big.bin", MediaKind::Data, codec::RAW, data.clone());
+        b.set_group_log2(10)
+            .add("big.bin", MediaKind::Data, codec::RAW, data.clone());
         let bytes = b.build().unwrap();
         let c = Container::parse(&bytes).unwrap();
         let section = c.get("big.bin").unwrap();
@@ -999,7 +1098,11 @@ mod tests {
         b.add_vector(v);
         assert!(matches!(
             b.build(),
-            Err(ContainerError::InvalidRecord { table: "vector", index: 0, .. })
+            Err(ContainerError::InvalidRecord {
+                table: "vector",
+                index: 0,
+                ..
+            })
         ));
     }
 
@@ -1009,7 +1112,11 @@ mod tests {
         b.add_vector(vector(0, 3));
         assert!(matches!(
             b.build(),
-            Err(ContainerError::InvalidRecord { table: "vector", index: 0, .. })
+            Err(ContainerError::InvalidRecord {
+                table: "vector",
+                index: 0,
+                ..
+            })
         ));
     }
 
@@ -1018,32 +1125,48 @@ mod tests {
         let bytes = sample_bytes();
         let mut bad = bytes.clone();
         bad[20] ^= 1;
-        assert_eq!(Container::parse(&bad).unwrap_err(), ContainerError::HeaderCrc);
+        assert_eq!(
+            Container::parse(&bad).unwrap_err(),
+            ContainerError::HeaderCrc
+        );
 
         let mut bad = bytes.clone();
         bad[dir_offset(&bytes, 0)] ^= 0xFF;
-        assert_eq!(Container::parse(&bad).unwrap_err(), ContainerError::PayloadHash { index: 0 });
+        assert_eq!(
+            Container::parse(&bad).unwrap_err(),
+            ContainerError::PayloadHash { index: 0 }
+        );
     }
 
     #[test]
     fn rejects_tampered_outboard() {
         let mut b = ContainerBuilder::new();
-        b.set_group_log2(10).add("big.bin", MediaKind::Data, codec::RAW, vec![7u8; 4096]);
+        b.set_group_log2(10)
+            .add("big.bin", MediaKind::Data, codec::RAW, vec![7u8; 4096]);
         let bytes = b.build().unwrap();
         let outboard_at = dir_offset(&bytes, 1);
         let mut bad = bytes.clone();
         bad[outboard_at + 5] ^= 1;
-        assert_eq!(Container::parse(&bad).unwrap_err(), ContainerError::PayloadHash { index: 0 });
+        assert_eq!(
+            Container::parse(&bad).unwrap_err(),
+            ContainerError::PayloadHash { index: 0 }
+        );
     }
 
     #[test]
     fn rejects_unknown_section_id_and_truncation() {
         let mut bad = sample_bytes();
         bad[HEADER_LEN] = 9;
-        assert_eq!(Container::parse(&bad).unwrap_err(), ContainerError::UnknownSection(9));
+        assert_eq!(
+            Container::parse(&bad).unwrap_err(),
+            ContainerError::UnknownSection(9)
+        );
 
         let bytes = sample_bytes();
-        assert_eq!(Container::parse(&bytes[..10]).unwrap_err(), ContainerError::TooSmall);
+        assert_eq!(
+            Container::parse(&bytes[..10]).unwrap_err(),
+            ContainerError::TooSmall
+        );
         assert!(matches!(
             Container::parse(&bytes[..bytes.len() - 8]),
             Err(ContainerError::OutOfBounds(_))

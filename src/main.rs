@@ -17,15 +17,26 @@ fn run_bundle(files: &[PathBuf], output: &Path) -> Result<(), String> {
     }
     let blob = builder.build().map_err(|e| e.to_string())?;
     fs::write(output, &blob).map_err(|e| format!("Cannot write {}: {e}", output.display()))?;
-    println!("Bundled {} files -> {} ({} bytes, KOG3)", files.len(), output.display(), blob.len());
+    println!(
+        "Bundled {} files -> {} ({} bytes, KOG3)",
+        files.len(),
+        output.display(),
+        blob.len()
+    );
     Ok(())
 }
 
 fn run_list(file: &Path) -> Result<(), String> {
     let bytes = fs::read(file).map_err(|e| format!("Cannot read {}: {e}", file.display()))?;
     let container = Container::parse(&bytes).map_err(|e| e.to_string())?;
-    println!("Format        : KOG3 container ({} sections)", container.sections().len());
-    println!("Integrity     : BLAKE3 tree, {} KiB groups", container.group_size() / 1024);
+    println!(
+        "Format        : KOG3 container ({} sections)",
+        container.sections().len()
+    );
+    println!(
+        "Integrity     : BLAKE3 tree, {} KiB groups",
+        container.group_size() / 1024
+    );
     for s in container.sections() {
         println!(
             "{:<9} codec={:<3} {:>10} B  blake3={}  {}",
@@ -75,7 +86,12 @@ fn main() {
         .subcommand(
             Command::new("bundle")
                 .about("Embed files into a KOG3 container")
-                .arg(Arg::new("files").required(true).num_args(1..).help("Files to embed"))
+                .arg(
+                    Arg::new("files")
+                        .required(true)
+                        .num_args(1..)
+                        .help("Files to embed"),
+                )
                 .arg(
                     Arg::new("output")
                         .short('o')
@@ -87,12 +103,20 @@ fn main() {
         .subcommand(
             Command::new("list")
                 .about("List the sections of a KOG3 container (validates bounds and checksums)")
-                .arg(Arg::new("file").required(true).help("Path to the KOG3 .kog file")),
+                .arg(
+                    Arg::new("file")
+                        .required(true)
+                        .help("Path to the KOG3 .kog file"),
+                ),
         )
         .subcommand(
             Command::new("extract")
                 .about("Extract the sections of a KOG3 container into a directory")
-                .arg(Arg::new("file").required(true).help("Path to the KOG3 .kog file"))
+                .arg(
+                    Arg::new("file")
+                        .required(true)
+                        .help("Path to the KOG3 .kog file"),
+                )
                 .arg(
                     Arg::new("output")
                         .short('o')

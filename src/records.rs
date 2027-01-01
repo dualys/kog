@@ -331,6 +331,20 @@ impl<'a> ChangeView<'a> {
     pub fn reserved_is_zero(&self) -> bool {
         self.0[62..64].iter().all(|&b| b == 0)
     }
+
+    /// Copies the entry into an owned record.
+    pub fn to_record(&self) -> ChangeRecord {
+        ChangeRecord {
+            epoch_id: self.epoch_id(),
+            prev_layer_hash: *self.prev_layer_hash(),
+            author_hlc: self.author_hlc(),
+            delta_recipe_idx: self.delta_recipe_idx(),
+            target_node_idx: self.target_node_idx(),
+            payload_len: self.payload_len(),
+            op_type: self.op_type(),
+            crdt_merge_rule: self.crdt_merge_rule(),
+        }
+    }
 }
 
 /// Owned form-slot descriptor (32 bytes): one editable field of a form.
