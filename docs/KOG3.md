@@ -34,9 +34,9 @@ The record count of each fixed table is `region_length / record_size`.
 |---|---|---|---|
 | 0 | 4 | `magic` | `"KOG3"` |
 | 4 | 2 | `version` | `1`. The note does not define major/minor encoding **(decided)** |
-| 6 | 2 | `flags` | `0`. Bit 0 set → `BigEndianFlag`. Other bits → `Unsupported` |
+| 6 | 2 | `flags` | Bit 0 set → `BigEndianFlag`. Bit 1 = encrypted, and must agree with `aead_algo`. Other bits → `Unsupported` |
 | 8 | 1 | `hash_algo` | `0` = BLAKE3. Other values → `Unsupported` |
-| 9 | 1 | `aead_algo` | `0` (not implemented yet). Other values → `Unsupported` |
+| 9 | 1 | `aead_algo` | `0` = none, `1` = XChaCha20-Poly1305 per integrity group (see Encryption). Other values → `Unsupported` |
 | 10 | 1 | `chunk` | Integrity group size as log2 of bytes, `10..=24`. Default `14` (16 KiB). Other values → `InvalidGroupSize` |
 | 11 | 1 | `rs_k_d` | `0` = no erasure coding, `0x62` = Reed-Solomon 6 data + 2 parity. Other values → `Unsupported` |
 | 12 | 4 | `header_crc` | CRC-32C over the header with these bytes zeroed |
@@ -67,16 +67,20 @@ Section IDs:
 | 3 | `SECTION_FORM_SLOTS` | 32 | `FormSlotRecord`s **(decided)** |
 | 4 | `SECTION_OUTBOARD` | 64 | Integrity tree of one payload, one section per payload **(decided)** |
 
+| 4 | `SECTION_OUTBOARD` | 64 | Integrity tree of one payload, one section per payload **(decided)** |
+| 5 | `SECTION_PARITY` | 0 | Reed-Solomon parity of one payload, with erasure coding **(decided)** |
+| 6 | `SECTION_SEAL` | 40 | Nonce and tag of each group of one payload, with encryption **(decided)** |
+
 Directory order: payloads (index `i`), then outboards (index `n + i`), then parities (index
-`2n + i`, only when erasure coding is on), then edges, then form slots. At most one edge section
-and one form-slot section are allowed.
+`2n + i`, only with erasure coding), then seals (next, only with encryption), then edges, then form
+slots. At most one edge section and one form-slot section are allowed.
 
 ## Footer
 
 | Offset | Size | Content |
 |---|---|---|
 | 0 | 8 | `u64` number of media entries |
-| 8 + 56·i | 56 | Entry i: `kind u16` 0, `codec u16` 2, `payload index u32` 4, `outboard index u32` 8, `name_off u32` 12, `name_len u32` 16, `parity index u32` 20, BLAKE3 root 24..56 |
+| 8 + 96·i | 96 | Entry i: `kind u16` 0, `codec u16` 2, `payload index u32` 4, `outboard index u32` 8, `name_off u32` 12, `name_len u32` 16, `parity index u32` 20 (0 without erasure), `seal index u32` 24 (0 without encryption), reserved `u32` 28 = 0, BLAKE3 root 32..64, BLAKE3 digest of the seals 64..96 (zero without encryption) |
 | after entries | — | UTF-8 names. Offsets are relative to the footer |
 
 Each payload and each outboard is referenced by exactly one entry. The footer ends with its
@@ -148,6 +152,32 @@ be lost and recovered. The generator is a Vandermonde matrix multiplied by the i
   written. `kog repair` exposes this. Damaged parity or outboards are regenerated from the
   recovered payload.
 
+## Encryption
+
+`crypto.rs` encrypts payloads with XChaCha20-Poly1305, from the RustCrypto `chacha20poly1305`
+crate 0.11. That crate resolves `chacha20` 0.10, which is outside the range of advisory
+GHSA-j2r6-2m5c-vgh5 (counter overflow in `chacha20` before 0.2.3).
+
+- **Key.** 32 bytes supplied by the caller. The CLI reads them from `--key-file`. No passphrase
+  key derivation yet **(decided)**.
+- **Groups.** Each integrity group is sealed separately with a fresh random 192-bit nonce. The
+  seal is the nonce followed by the 16-byte tag, 40 bytes per group, in a `SECTION_SEAL`
+  section **(decided)**.
+- **Associated data.** The group index and the group count, each `u64` little-endian. Reordering
+  groups, or dropping groups from the end, fails authentication **(decided)**.
+- **Stored bytes are ciphertext.** The BLAKE3 tree, the outboard and the parity are computed over
+  the ciphertext, so `verify` and `repair` need no key. The root does not confirm a guessed
+  plaintext **(decided)**.
+- **Seals.** The footer stores the BLAKE3 digest of each payload's seals, and `open` checks it.
+  Seals are not covered by the tree or the parity. Damage to a seal is detected, not repaired.
+- **Access.** `Section::plaintext(&key)` decrypts and authenticates every group. Repair and merge
+  copy encrypted sections as ciphertext with their seals, so they never need the key.
+- **Limit.** The payload is not bound to its container or its name. An encrypted payload can be
+  moved into another file that uses the same key.
+
+The header sets `aead_algo = 1` and flag bit 1. The container's plaintext sections are read only
+with the key. Header, records, names and the change log stay in clear.
+
 ## Change-log merge
 
 `crdt.rs` merges change logs. The state of a log is the set of its entries. An entry's
@@ -173,8 +203,8 @@ identity is the BLAKE3 hash of its 64-byte encoding.
 `Container::parse` rejects the file if any of these hold.
 
 1. Buffer shorter than 64 bytes, or magic or version wrong.
-2. Bit 0 of `flags` set (`BigEndianFlag`), any other flag set, or `hash_algo`, `aead_algo` or
-   `rs_k_d` not supported. `chunk` outside `10..=24`.
+2. Bit 0 of `flags` set (`BigEndianFlag`), a flag other than bit 1 set, or `hash_algo`, `aead_algo`
+   or `rs_k_d` not supported. Bit 1 disagreeing with `aead_algo`. `chunk` outside `10..=24`.
 3. Header CRC-32C mismatch.
 4. An offset is unaligned, below 64, out of order, or beyond the buffer.
 5. A region length is not a multiple of its record size.
@@ -191,14 +221,14 @@ identity is the BLAKE3 hash of its 64-byte encoding.
     edge `target_idx` or form-slot `target_node_idx` out of range; change reserved bytes non-zero.
 13. With erasure coding, a parity section differs from the Reed-Solomon parity of its payload.
     Without it, a footer parity index is non-zero.
+14. With encryption, a seal section does not match its payload's group count, or its digest
+    differs from the footer digest. Without it, a footer seal index or digest is non-zero.
 
 ## Not implemented yet
 
 These are described in the design note and are reserved in the header. Setting them is rejected
 until they exist.
 
-- **Authenticated encryption** (AEGIS-256, Ascon-AEAD128, XChaCha20-Poly1305). Nonce construction
-  and key derivation are not specified in the note.
 - **KPACK recipes.** Recipe indices are stored but not resolved.
 - **Node and vector merge.** Only change logs are merged, by `crdt.rs`. Node and vector tables
   are not merged yet.
@@ -212,9 +242,8 @@ These ideas follow from the current code. None of them changes the format yet.
 - **Stable node identity for merging.** Nodes are addressed by position (`vector_idx`,
   `target_idx`), so two files cannot merge node tables. Keying nodes by `node_id` and remapping
   indices on merge would extend `crdt.rs` to nodes and vectors.
-- **Nonces from the tree.** Derive a key per payload from its BLAKE3 root (`derive_key`), and use
-  the group index as nonce. Group nonces then never repeat under one key, and each group's tag
-  can bind to its position in the tree.
+- **Key derivation.** The caller supplies the 32-byte key. Deriving it from a passphrase (for
+  example Argon2id, stored salt) is not implemented.
 - **Lazy parse for large files.** Done in part: `Container::open` checks the index without
   hashing payloads, and `verify` is a separate step. Verifying groups as they are read, from a
   file instead of a buffer, is still open.

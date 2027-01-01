@@ -64,9 +64,16 @@ pub fn merge_files(a: &[u8], b: &[u8]) -> Result<Merged, MergeFileError> {
     if a.erasure() != b.erasure() {
         return Err(MergeFileError::BaseMismatch("erasure setting"));
     }
+    if a.encrypted() != b.encrypted() {
+        return Err(MergeFileError::BaseMismatch("encryption"));
+    }
     let same_sections = a.sections().len() == b.sections().len()
         && a.sections().iter().zip(b.sections()).all(|(x, y)| {
-            x.name == y.name && x.kind == y.kind && x.codec == y.codec && x.data == y.data
+            x.name == y.name
+                && x.kind == y.kind
+                && x.codec == y.codec
+                && x.data == y.data
+                && x.seal == y.seal
         });
     if !same_sections {
         return Err(MergeFileError::BaseMismatch("media sections"));
@@ -107,9 +114,14 @@ pub fn merge_files(a: &[u8], b: &[u8]) -> Result<Merged, MergeFileError> {
     let mut builder = ContainerBuilder::new();
     builder
         .set_group_log2(a.group_log2())
-        .set_erasure(a.erasure());
+        .set_erasure(a.erasure())
+        .set_encrypted(a.encrypted());
     for s in a.sections() {
-        builder.add(s.name, s.kind, s.codec, s.data.to_vec());
+        if s.is_encrypted() {
+            builder.add_sealed(s.name, s.kind, s.codec, s.data.to_vec(), s.seal.to_vec());
+        } else {
+            builder.add(s.name, s.kind, s.codec, s.data.to_vec());
+        }
     }
     for n in a.nodes() {
         builder.add_node(n.to_record());

@@ -1,6 +1,7 @@
 pub mod container;
 pub mod crc;
 pub mod crdt;
+pub mod crypto;
 pub mod erasure;
 pub mod integrity;
 pub mod merge;

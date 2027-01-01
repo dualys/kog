@@ -6,16 +6,20 @@
 //! |---|---|---|
 //! | Header | `[0, 64)` | magic, version, flags, algorithm settings, six table offsets, header CRC-32C |
 //! | Section directory | `[off_section_dir, off_recipes)` | `DirEntry` × n, 32 bytes each |
-//! | Payloads | `[off_recipes, off_nodes)` | media payloads and integrity outboards, 8-byte aligned |
+//! | Payloads | `[off_recipes, off_nodes)` | media payloads, outboards, parity and seals, 8-byte aligned |
 //! | Nodes | `[off_nodes, off_vectors)` | `NodeRecord` × n, 64 bytes each |
 //! | Vectors | `[off_vectors, off_layers_forms)` | `VectorRecord` × n, 32 bytes each |
 //! | Change log | `[off_layers_forms, off_footer)` | `ChangeRecord` × n, 64 bytes each |
-//! | Footer | `[off_footer, file_len)` | media index with BLAKE3 roots, then names |
+//! | Footer | `[off_footer, file_len)` | media index with BLAKE3 roots and seal digests, then names |
 //!
 //! Edges and form slots are stored as payload sections (`SECTION_EDGES`,
-//! `SECTION_FORM_SLOTS`). Each media payload has an outboard section (`SECTION_OUTBOARD`)
-//! holding its BLAKE3 integrity tree. See `integrity` and docs/KOG3.md.
+//! `SECTION_FORM_SLOTS`). Each media payload has an outboard section (`SECTION_OUTBOARD`) holding
+//! its BLAKE3 integrity tree. With erasure coding it also has a parity section, and with
+//! encryption a seal section (`SECTION_SEAL`). See `integrity`, `erasure`, `crypto` and
+//! docs/KOG3.md.
 
+use crate::crc::crc32c_compute;
+use crate::crypto::{self, Key, SEAL_LEN};
 use crate::erasure;
 use crate::integrity::{self, NODE_LEN};
 use crate::records::{
@@ -29,14 +33,22 @@ pub const KOG3_MAGIC: [u8; 4] = *b"KOG3";
 pub const KOG3_VERSION: u16 = 1;
 pub const HEADER_LEN: usize = 64;
 pub const DIR_ENTRY_LEN: usize = 32;
-/// Footer entry: kind, codec, payload index, outboard index, name offset and length, reserved,
-/// then the 32-byte BLAKE3 root.
-const FOOTER_ENTRY_LEN: usize = 56;
+/// Footer entry: kind, codec, five `u32` indices, a reserved word, the payload's BLAKE3 root and
+/// the BLAKE3 digest of its seals.
+const FOOTER_ENTRY_LEN: usize = 96;
 const ALIGN: usize = 8;
 /// Group size used when none is set: 2^14 = 16 KiB.
 pub const DEFAULT_GROUP_LOG2: u8 = 14;
 /// Header value for BLAKE3, the only hash algorithm defined.
 const HASH_BLAKE3: u8 = 0;
+/// Header value for `aead_algo`: no encryption.
+const AEAD_NONE: u8 = 0;
+/// Header value for `aead_algo`: XChaCha20-Poly1305 per integrity group.
+const AEAD_XCHACHA20: u8 = 1;
+/// Header flag bit 1: the container is encrypted. It must agree with `aead_algo`.
+const FLAG_AEAD: u16 = 0b10;
+/// Header value of `rs_k_d` for Reed-Solomon 6 data + 2 parity shards, `(k << 4) | m`.
+const ERASURE_6_2: u8 = 0x62;
 
 /// Media payload, described by the footer index.
 pub const SECTION_PAYLOAD: u16 = 1;
@@ -46,10 +58,10 @@ pub const SECTION_EDGES: u16 = 2;
 pub const SECTION_FORM_SLOTS: u16 = 3;
 /// Integrity tree of one payload: 64-byte nodes in pre-order.
 pub const SECTION_OUTBOARD: u16 = 4;
-/// Reed-Solomon 6+2 parity of one payload: two shards, concatenated.
+/// Reed-Solomon parity of one payload: two shards, concatenated.
 pub const SECTION_PARITY: u16 = 5;
-/// Header value of `rs_k_d` for Reed-Solomon 6 data + 2 parity shards, `(k << 4) | m`.
-const ERASURE_6_2: u8 = 0x62;
+/// Nonce and tag of each group of one encrypted payload, `SEAL_LEN` bytes per group.
+pub const SECTION_SEAL: u16 = 6;
 
 const TABLE_NAMES: [&str; 6] = [
     "section directory",
@@ -168,6 +180,13 @@ pub enum ContainerError {
         index: usize,
         reason: &'static str,
     },
+    /// An encrypted container was built, but a plaintext section has no key to encrypt it.
+    MissingKey,
+    /// Group `group` of an encrypted payload did not authenticate. The key is wrong, or the data
+    /// was changed.
+    Authentication {
+        group: usize,
+    },
 }
 
 impl fmt::Display for ContainerError {
@@ -203,6 +222,13 @@ impl fmt::Display for ContainerError {
             } => {
                 write!(f, "invalid {table} record {index}: {reason}")
             }
+            Self::MissingKey => write!(f, "the container is encrypted but no key was given"),
+            Self::Authentication { group } => {
+                write!(
+                    f,
+                    "group {group} failed authentication: wrong key or damaged data"
+                )
+            }
         }
     }
 }
@@ -215,13 +241,17 @@ pub struct Section<'a> {
     pub name: &'a str,
     pub kind: MediaKind,
     pub codec: u16,
-    /// BLAKE3 hash of the payload. Equal to `blake3::hash(data)`.
+    /// BLAKE3 hash of `data`, the stored bytes. Equal to `blake3::hash(data)` when unencrypted.
     pub root: [u8; 32],
+    /// Stored bytes: the plaintext, or ciphertext when the container is encrypted.
     pub data: &'a [u8],
     /// Integrity tree nodes for `data` (64 bytes each, pre-order).
     pub outboard: &'a [u8],
     /// Reed-Solomon parity shards of `data`. Empty when erasure coding is off.
     pub parity: &'a [u8],
+    /// Nonce and tag of each group, `SEAL_LEN` bytes per group. Empty when not encrypted.
+    pub seal: &'a [u8],
+    encrypted: bool,
     parity_index: usize,
     group_log2: u8,
 }
@@ -232,12 +262,12 @@ impl Section<'_> {
         1 << self.group_log2
     }
 
-    /// Whether the payload matches its BLAKE3 root and outboard.
-    pub fn is_intact(&self) -> bool {
-        integrity::verify(self.data, self.outboard, &self.root, self.group_log2)
+    /// Whether `data` is ciphertext.
+    pub fn is_encrypted(&self) -> bool {
+        self.encrypted
     }
 
-    /// Checks group `index` given its bytes. Only this group and the outboard are needed,
+    /// Checks group `index` given its stored bytes. Only this group and the outboard are needed,
     /// not the rest of the payload.
     pub fn verify_group(&self, index: usize, group: &[u8]) -> bool {
         integrity::verify_group(
@@ -249,6 +279,21 @@ impl Section<'_> {
             group,
         )
     }
+
+    /// Whether the stored bytes match their BLAKE3 root and outboard.
+    pub fn is_intact(&self) -> bool {
+        integrity::verify(self.data, self.outboard, &self.root, self.group_log2)
+    }
+
+    /// Returns the plaintext. An unencrypted section is returned as stored. An encrypted one is
+    /// decrypted, and every group is authenticated against its seal.
+    pub fn plaintext(&self, key: &Key) -> Result<Vec<u8>, ContainerError> {
+        if !self.encrypted {
+            return Ok(self.data.to_vec());
+        }
+        crypto::open(key, self.data, self.seal, self.group_size())
+            .map_err(|group| ContainerError::Authentication { group })
+    }
 }
 
 /// A validated container, borrowing from the source buffer.
@@ -257,6 +302,7 @@ pub struct Container<'a> {
     sections: Vec<Section<'a>>,
     group_log2: u8,
     erasure: bool,
+    encrypted: bool,
     nodes: &'a [u8],
     vectors: &'a [u8],
     edges: &'a [u8],
@@ -264,12 +310,19 @@ pub struct Container<'a> {
     form_slots: &'a [u8],
 }
 
+/// Stored bytes and seals of one section.
+type Stored = (Vec<u8>, Vec<u8>);
+
+/// A media section as added to the builder, before it is stored.
 #[derive(Debug)]
 struct SectionInput {
     name: String,
     kind: MediaKind,
     codec: u16,
+    /// Plaintext, or ciphertext when `seal` is set.
     data: Vec<u8>,
+    /// Seals of `data`, when `data` is already ciphertext.
+    seal: Option<Vec<u8>>,
 }
 
 /// Section directory entry. Offsets are absolute.
@@ -294,10 +347,13 @@ impl DirEntry {
 }
 
 /// Builds a KOG3 container from media sections and records.
-#[derive(Debug)]
+///
+/// The builder holds the key, if any, so it is not printed by `Debug`.
 pub struct ContainerBuilder {
     group_log2: u8,
     erasure: bool,
+    key: Option<Key>,
+    encrypted: bool,
     sections: Vec<SectionInput>,
     nodes: Vec<NodeRecord>,
     vectors: Vec<VectorRecord>,
@@ -311,6 +367,8 @@ impl Default for ContainerBuilder {
         Self {
             group_log2: DEFAULT_GROUP_LOG2,
             erasure: false,
+            key: None,
+            encrypted: false,
             sections: Vec::new(),
             nodes: Vec::new(),
             vectors: Vec::new(),
@@ -332,14 +390,26 @@ impl ContainerBuilder {
         self
     }
 
-    /// Enables Reed-Solomon 6+2 parity for every payload. Any two shards of a payload's
-    /// stripe can then be lost and recovered with `erasure::reconstruct`.
+    /// Enables Reed-Solomon 6+2 parity for every payload. Any two shards of a payload's stripe
+    /// can then be lost and recovered with `erasure::reconstruct`.
     pub fn set_erasure(&mut self, on: bool) -> &mut Self {
         self.erasure = on;
         self
     }
 
-    /// Adds a media section.
+    /// Encrypts every plaintext section with `key` when the container is built.
+    pub fn set_key(&mut self, key: Key) -> &mut Self {
+        self.key = Some(key);
+        self
+    }
+
+    /// Marks the container as encrypted. Plaintext sections then need a key to be built.
+    pub fn set_encrypted(&mut self, on: bool) -> &mut Self {
+        self.encrypted = on;
+        self
+    }
+
+    /// Adds a plaintext media section.
     pub fn add(
         &mut self,
         name: impl Into<String>,
@@ -352,6 +422,27 @@ impl ContainerBuilder {
             kind,
             codec,
             data: data.into(),
+            seal: None,
+        });
+        self
+    }
+
+    /// Adds a section that is already encrypted, with its seals. Used to copy an encrypted
+    /// section without its key.
+    pub fn add_sealed(
+        &mut self,
+        name: impl Into<String>,
+        kind: MediaKind,
+        codec: u16,
+        ciphertext: impl Into<Vec<u8>>,
+        seal: impl Into<Vec<u8>>,
+    ) -> &mut Self {
+        self.sections.push(SectionInput {
+            name: name.into(),
+            kind,
+            codec,
+            data: ciphertext.into(),
+            seal: Some(seal.into()),
         });
         self
     }
@@ -381,8 +472,25 @@ impl ContainerBuilder {
         push(&mut self.form_slots, slot)
     }
 
-    /// Serializes the container. The output is parsed back before it is returned, so an
-    /// invalid record (for example a `-128` vector component) is reported here.
+    /// The stored bytes and seals of each section, in order. Seals are empty when the container
+    /// is not encrypted.
+    fn stored_sections(&self, encrypted: bool) -> Result<Vec<Stored>, ContainerError> {
+        let group = 1usize << self.group_log2;
+        self.sections
+            .iter()
+            .map(|s| match &s.seal {
+                Some(seal) => Ok((s.data.clone(), seal.clone())),
+                None if encrypted => {
+                    let key = self.key.ok_or(ContainerError::MissingKey)?;
+                    Ok(crypto::seal(&key, &s.data, group))
+                }
+                None => Ok((s.data.clone(), Vec::new())),
+            })
+            .collect()
+    }
+
+    /// Serializes the container. The output is opened again before it is returned, so an invalid
+    /// record (for example a `-128` vector component) is reported here.
     pub fn build(&self) -> Result<Vec<u8>, ContainerError> {
         if !(integrity::MIN_LOG2..=integrity::MAX_LOG2).contains(&self.group_log2) {
             return Err(ContainerError::InvalidGroupSize(self.group_log2));
@@ -398,46 +506,50 @@ impl ContainerBuilder {
             u32_of(len)?;
         }
 
+        let encrypted =
+            self.encrypted || self.key.is_some() || self.sections.iter().any(|s| s.seal.is_some());
+        let group = 1usize << self.group_log2;
+        let stored = self.stored_sections(encrypted)?;
+
         let edge_bytes: Vec<u8> = self.edges.iter().flat_map(|e| e.encode()).collect();
         let form_bytes: Vec<u8> = self.form_slots.iter().flat_map(|f| f.encode()).collect();
         let node_bytes: Vec<u8> = self.nodes.iter().flat_map(|n| n.encode()).collect();
         let vector_bytes: Vec<u8> = self.vectors.iter().flat_map(|v| v.encode()).collect();
         let change_bytes: Vec<u8> = self.changes.iter().flat_map(|c| c.encode()).collect();
 
-        let trees: Vec<integrity::Tree> = self
-            .sections
+        let trees: Vec<integrity::Tree> = stored
             .iter()
-            .map(|s| integrity::build(&s.data, self.group_log2))
+            .map(|(data, _)| integrity::build(data, self.group_log2))
             .collect();
-
-        let has_edges = !self.edges.is_empty();
-        let has_forms = !self.form_slots.is_empty();
-        let n = self.sections.len();
         let parities: Vec<Vec<u8>> = if self.erasure {
-            let align = 1usize << self.group_log2;
-            self.sections
+            stored
                 .iter()
-                .map(|s| erasure::encode(&s.data, align))
+                .map(|(data, _)| erasure::encode(data, group))
                 .collect()
         } else {
             Vec::new()
         };
-        let section_count =
-            n * (2 + usize::from(self.erasure)) + usize::from(has_edges) + usize::from(has_forms);
+
+        let has_edges = !self.edges.is_empty();
+        let has_forms = !self.form_slots.is_empty();
+        let n = self.sections.len();
+        let section_count = n * (2 + usize::from(self.erasure) + usize::from(encrypted))
+            + usize::from(has_edges)
+            + usize::from(has_forms);
         let off_recipes = HEADER_LEN + section_count * DIR_ENTRY_LEN;
 
-        // Payloads first, then outboards, then edges and form slots. Footer entry i refers
-        // to payload i (directory index i) and its outboard (directory index n + i).
+        // Directory order: payloads (index i), outboards (n + i), parities (2n + i, with erasure
+        // coding), seals (next, with encryption), then edges and form slots.
         let mut payloads = Vec::new();
         let mut dir = Vec::with_capacity(section_count);
-        for s in &self.sections {
+        for (data, _) in &stored {
             dir.push(place(
                 &mut payloads,
                 off_recipes,
                 SECTION_PAYLOAD,
                 0,
                 0,
-                &s.data,
+                data,
             ));
         }
         for t in &trees {
@@ -461,6 +573,19 @@ impl ContainerBuilder {
                 0,
                 parity,
             ));
+        }
+        if encrypted {
+            for (_, seal) in &stored {
+                let count = (seal.len() / SEAL_LEN) as u64;
+                dir.push(place(
+                    &mut payloads,
+                    off_recipes,
+                    SECTION_SEAL,
+                    SEAL_LEN as u16,
+                    count,
+                    seal,
+                ));
+            }
         }
         if has_edges {
             let count = self.edges.len() as u64;
@@ -490,15 +615,17 @@ impl ContainerBuilder {
         let off_vectors = off_nodes + node_bytes.len();
         let off_layers = off_vectors + vector_bytes.len();
         let off_footer = off_layers + change_bytes.len();
-        let footer = build_footer(&self.sections, &trees, self.erasure)?;
+        let footer = build_footer(&self.sections, &stored, &trees, self.erasure, encrypted)?;
 
         let mut out = Vec::with_capacity(off_footer + footer.len());
         out.extend_from_slice(&KOG3_MAGIC);
         out.extend_from_slice(&KOG3_VERSION.to_le_bytes());
-        out.extend_from_slice(&[0u8; 2]); // flags: none set
-        // hash = BLAKE3, AEAD = none, chunk = group size, erasure = 6+2 or none
+        let flags = if encrypted { FLAG_AEAD } else { 0 };
+        out.extend_from_slice(&flags.to_le_bytes());
+        // hash = BLAKE3, AEAD, chunk = group size, erasure = 6+2 or none
+        let aead = if encrypted { AEAD_XCHACHA20 } else { AEAD_NONE };
         let rs = if self.erasure { ERASURE_6_2 } else { 0 };
-        out.extend_from_slice(&[HASH_BLAKE3, 0, self.group_log2, rs]);
+        out.extend_from_slice(&[HASH_BLAKE3, aead, self.group_log2, rs]);
         out.extend_from_slice(&[0u8; 4]); // header CRC, filled below
         for off in [
             HEADER_LEN,
@@ -566,21 +693,25 @@ fn place(
     }
 }
 
-/// Footer: `u64` media count, one 56-byte index entry per media section, then names.
+/// Footer: `u64` media count, one 96-byte index entry per media section, then names.
 /// Entry fields: kind `u16` 0, codec `u16` 2, payload index `u32` 4, outboard index `u32` 8,
-/// name offset `u32` 12, name length `u32` 16, reserved `u32` 20, BLAKE3 root 24..56.
-/// Name offsets are relative to the footer.
+/// name offset `u32` 12, name length `u32` 16, parity index `u32` 20 (0 without erasure coding),
+/// seal index `u32` 24 (0 without encryption), reserved `u32` 28 = 0, BLAKE3 root 32..64,
+/// seal digest 64..96 (zero without encryption). Name offsets are relative to the footer.
 fn build_footer(
     sections: &[SectionInput],
+    stored: &[(Vec<u8>, Vec<u8>)],
     trees: &[integrity::Tree],
     erasure: bool,
+    encrypted: bool,
 ) -> Result<Vec<u8>, ContainerError> {
     let n = sections.len();
+    let seal_base = 2 * n + if erasure { n } else { 0 };
     let names_start = 8 + FOOTER_ENTRY_LEN * n;
     let mut entries = Vec::with_capacity(names_start);
     let mut names = Vec::new();
     entries.extend_from_slice(&(n as u64).to_le_bytes());
-    for (i, (s, tree)) in sections.iter().zip(trees).enumerate() {
+    for (i, ((s, (_, seal)), tree)) in sections.iter().zip(stored).zip(trees).enumerate() {
         let name_off = names_start + names.len();
         names.extend_from_slice(s.name.as_bytes());
         entries.extend_from_slice(&(s.kind as u16).to_le_bytes());
@@ -589,10 +720,18 @@ fn build_footer(
         entries.extend_from_slice(&u32_of(n + i)?.to_le_bytes());
         entries.extend_from_slice(&u32_of(name_off)?.to_le_bytes());
         entries.extend_from_slice(&u32_of(s.name.len())?.to_le_bytes());
-        // Parity index: directory index of this payload's parity section, or 0 when off.
         let parity_idx = if erasure { u32_of(2 * n + i)? } else { 0 };
         entries.extend_from_slice(&parity_idx.to_le_bytes());
+        let seal_idx = if encrypted { u32_of(seal_base + i)? } else { 0 };
+        entries.extend_from_slice(&seal_idx.to_le_bytes());
+        entries.extend_from_slice(&[0u8; 4]);
         entries.extend_from_slice(&tree.root);
+        let digest = if encrypted {
+            *blake3::hash(seal).as_bytes()
+        } else {
+            [0u8; 32]
+        };
+        entries.extend_from_slice(&digest);
     }
     entries.extend_from_slice(&names);
     pad_to_align(&mut entries);
@@ -603,7 +742,7 @@ fn header_crc(header: &[u8]) -> u32 {
     let mut tmp = [0u8; HEADER_LEN];
     tmp.copy_from_slice(&header[..HEADER_LEN]);
     tmp[12..16].fill(0);
-    crate::crc::crc32c_compute(&tmp)
+    crc32c_compute(&tmp)
 }
 
 fn to_usize(v: u64, what: &'static str) -> Result<usize, ContainerError> {
@@ -619,7 +758,8 @@ fn section_slice<'a>(buf: &'a [u8], dir: &[DirEntry], id: u16) -> &'a [u8] {
 
 impl<'a> Container<'a> {
     /// Validates the whole file: structure first, then every payload against its BLAKE3
-    /// tree and, with erasure coding, its parity.
+    /// tree and, with erasure coding, its parity. Encrypted payloads are not decrypted here; use
+    /// `Section::plaintext` for that.
     pub fn parse(buf: &'a [u8]) -> Result<Self, ContainerError> {
         let container = Self::open(buf)?;
         container.verify()?;
@@ -627,7 +767,8 @@ impl<'a> Container<'a> {
     }
 
     /// Validates the structure of `buf`: header, offsets, alignment, directory, footer index,
-    /// records and names. Payloads are not hashed. Call `verify` before trusting their bytes.
+    /// records, names and seal digests. Payloads are not hashed. Call `verify` before trusting
+    /// their bytes.
     pub fn open(buf: &'a [u8]) -> Result<Self, ContainerError> {
         if buf.len() < HEADER_LEN {
             return Err(ContainerError::TooSmall);
@@ -643,24 +784,31 @@ impl<'a> Container<'a> {
         if flags & 1 != 0 {
             return Err(ContainerError::BigEndianFlag);
         }
-        if flags != 0 {
+        if flags & !FLAG_AEAD != 0 {
             return Err(ContainerError::Unsupported("header flags"));
         }
         if buf[8] != HASH_BLAKE3 {
             return Err(ContainerError::Unsupported("hash algorithm"));
         }
-        if buf[9] != 0 {
-            return Err(ContainerError::Unsupported("AEAD"));
+        let encrypted = match buf[9] {
+            AEAD_NONE => false,
+            AEAD_XCHACHA20 => true,
+            _ => return Err(ContainerError::Unsupported("AEAD algorithm")),
+        };
+        if (flags & FLAG_AEAD != 0) != encrypted {
+            return Err(ContainerError::Unsupported(
+                "AEAD flag does not match algorithm",
+            ));
+        }
+        let group_log2 = buf[10];
+        if !(integrity::MIN_LOG2..=integrity::MAX_LOG2).contains(&group_log2) {
+            return Err(ContainerError::InvalidGroupSize(group_log2));
         }
         let erasure = match buf[11] {
             0 => false,
             ERASURE_6_2 => true,
             _ => return Err(ContainerError::Unsupported("erasure layout")),
         };
-        let group_log2 = buf[10];
-        if !(integrity::MIN_LOG2..=integrity::MAX_LOG2).contains(&group_log2) {
-            return Err(ContainerError::InvalidGroupSize(group_log2));
-        }
         if rd_u32(buf, 12) != header_crc(&buf[..HEADER_LEN]) {
             return Err(ContainerError::HeaderCrc);
         }
@@ -720,6 +868,7 @@ impl<'a> Container<'a> {
             let expected_elem_size = match section_id {
                 SECTION_PAYLOAD | SECTION_PARITY => 0,
                 SECTION_OUTBOARD => NODE_LEN as u16,
+                SECTION_SEAL => SEAL_LEN as u16,
                 SECTION_EDGES => EDGE_LEN as u16,
                 SECTION_FORM_SLOTS => FORM_SLOT_LEN as u16,
                 other => return Err(ContainerError::UnknownSection(other)),
@@ -776,6 +925,12 @@ impl<'a> Container<'a> {
                 "parity sections do not match payloads",
             ));
         }
+        let seal_count = if encrypted { payload_count } else { 0 };
+        if count_of(SECTION_SEAL) != seal_count {
+            return Err(ContainerError::InvalidIndex(
+                "seal sections do not match payloads",
+            ));
+        }
 
         let footer: &'a [u8] = &buf[off_footer..];
         let count = to_usize(rd_u64(footer, 0), "footer index")?;
@@ -791,6 +946,7 @@ impl<'a> Container<'a> {
         let mut seen_payload = vec![false; dir.len()];
         let mut seen_outboard = vec![false; dir.len()];
         let mut seen_parity = vec![false; dir.len()];
+        let mut seen_seal = vec![false; dir.len()];
         let mut names_end = names_start;
         let mut sections = Vec::with_capacity(count);
         for j in 0..count {
@@ -804,8 +960,14 @@ impl<'a> Container<'a> {
             let name_off = rd_u32(footer, e + 12) as usize;
             let name_len = rd_u32(footer, e + 16) as usize;
             let parity_idx = rd_u32(footer, e + 20) as usize;
+            let seal_idx = rd_u32(footer, e + 24) as usize;
+            if rd_u32(footer, e + 28) != 0 {
+                return Err(ContainerError::InvalidIndex("footer reserved field"));
+            }
             let mut root = [0u8; 32];
-            root.copy_from_slice(&footer[e + 24..e + 56]);
+            root.copy_from_slice(&footer[e + 32..e + 64]);
+            let mut digest = [0u8; 32];
+            digest.copy_from_slice(&footer[e + 64..e + 96]);
 
             let payload = dir
                 .get(payload_idx)
@@ -821,6 +983,13 @@ impl<'a> Container<'a> {
             if std::mem::replace(&mut seen_outboard[outboard_idx], true) {
                 return Err(ContainerError::InvalidIndex("outboard used twice"));
             }
+            if outboard_entry.elem_count != integrity::node_count(payload.len, group_log2) as u64 {
+                return Err(ContainerError::InvalidSection {
+                    index: outboard_idx,
+                    reason: "outboard size does not match payload",
+                });
+            }
+
             let parity_entry = if erasure {
                 let entry = dir
                     .get(parity_idx)
@@ -829,20 +998,6 @@ impl<'a> Container<'a> {
                 if std::mem::replace(&mut seen_parity[parity_idx], true) {
                     return Err(ContainerError::InvalidIndex("parity used twice"));
                 }
-                Some(entry)
-            } else {
-                if parity_idx != 0 {
-                    return Err(ContainerError::InvalidIndex("footer parity index"));
-                }
-                None
-            };
-            if outboard_entry.elem_count != integrity::node_count(payload.len, group_log2) as u64 {
-                return Err(ContainerError::InvalidSection {
-                    index: outboard_idx,
-                    reason: "outboard size does not match payload",
-                });
-            }
-            if let Some(entry) = parity_entry {
                 let expected = 2 * erasure::shard_len(payload.len, 1 << group_log2);
                 if entry.len != expected {
                     return Err(ContainerError::InvalidSection {
@@ -850,7 +1005,36 @@ impl<'a> Container<'a> {
                         reason: "parity size does not match payload",
                     });
                 }
-            }
+                Some(entry)
+            } else {
+                if parity_idx != 0 {
+                    return Err(ContainerError::InvalidIndex("footer parity index"));
+                }
+                None
+            };
+
+            let seal_entry = if encrypted {
+                let entry = dir
+                    .get(seal_idx)
+                    .filter(|d| d.section_id == SECTION_SEAL)
+                    .ok_or(ContainerError::InvalidIndex("footer seal index"))?;
+                if std::mem::replace(&mut seen_seal[seal_idx], true) {
+                    return Err(ContainerError::InvalidIndex("seal used twice"));
+                }
+                let groups = crypto::group_count(payload.len, 1 << group_log2);
+                if entry.elem_count != groups as u64 {
+                    return Err(ContainerError::InvalidSection {
+                        index: seal_idx,
+                        reason: "seal count does not match payload groups",
+                    });
+                }
+                Some(entry)
+            } else {
+                if seal_idx != 0 || digest != [0u8; 32] {
+                    return Err(ContainerError::InvalidIndex("footer seal fields"));
+                }
+                None
+            };
 
             let name_end = name_off
                 .checked_add(name_len)
@@ -866,6 +1050,19 @@ impl<'a> Container<'a> {
                 Some(entry) => &buf[entry.offset..entry.offset + entry.len],
                 None => &buf[0..0],
             };
+            let seal: &'a [u8] = match seal_entry {
+                Some(entry) => {
+                    let bytes = &buf[entry.offset..entry.offset + entry.len];
+                    if *blake3::hash(bytes).as_bytes() != digest {
+                        return Err(ContainerError::InvalidSection {
+                            index: seal_idx,
+                            reason: "seal digest does not match",
+                        });
+                    }
+                    bytes
+                }
+                None => &buf[0..0],
+            };
             sections.push(Section {
                 name,
                 kind,
@@ -874,6 +1071,8 @@ impl<'a> Container<'a> {
                 data,
                 outboard,
                 parity,
+                seal,
+                encrypted,
                 parity_index: parity_idx,
                 group_log2,
             });
@@ -954,6 +1153,7 @@ impl<'a> Container<'a> {
             sections,
             group_log2,
             erasure,
+            encrypted,
             nodes,
             vectors,
             edges,
@@ -963,7 +1163,7 @@ impl<'a> Container<'a> {
     }
 
     /// Checks every payload against its BLAKE3 root and outboard and, with erasure coding,
-    /// against its parity. `open` does not do this.
+    /// against its parity. Stored bytes are checked, so no key is needed. `open` does not do this.
     pub fn verify(&self) -> Result<(), ContainerError> {
         for (index, s) in self.sections.iter().enumerate() {
             if !integrity::verify(s.data, s.outboard, &s.root, self.group_log2) {
@@ -982,6 +1182,11 @@ impl<'a> Container<'a> {
     /// Whether payloads carry Reed-Solomon parity.
     pub fn erasure(&self) -> bool {
         self.erasure
+    }
+
+    /// Whether payloads are encrypted, one seal per integrity group.
+    pub fn encrypted(&self) -> bool {
+        self.encrypted
     }
 
     /// Integrity group size as log2 of bytes.
@@ -1036,6 +1241,8 @@ pub fn is_container(buf: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const KEY: Key = [0x42u8; 32];
 
     fn node(node_id: u64, vector_idx: u32) -> NodeRecord {
         NodeRecord {
@@ -1137,6 +1344,7 @@ mod tests {
 
         let c = Container::parse(&bytes).unwrap();
         assert_eq!(c.sections().len(), 2);
+        assert!(!c.encrypted());
         assert_eq!(c.get("intro.txt").unwrap().data, b"Hello");
         assert_eq!(
             c.get("intro.txt").unwrap().root,
@@ -1369,9 +1577,112 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_payload_decrypts_only_with_the_key() {
+        let plain: Vec<u8> = (0..3000).map(|i| (i % 200) as u8).collect();
+        let mut b = ContainerBuilder::new();
+        b.set_group_log2(10).set_key(KEY).add(
+            "secret.bin",
+            MediaKind::Data,
+            codec::RAW,
+            plain.clone(),
+        );
+        let bytes = b.build().unwrap();
+
+        let c = Container::parse(&bytes).unwrap();
+        assert!(c.encrypted());
+        let section = c.get("secret.bin").unwrap();
+        assert!(section.is_encrypted());
+        assert_ne!(section.data, plain.as_slice());
+        assert_eq!(section.plaintext(&KEY).unwrap(), plain);
+        assert_eq!(
+            section.plaintext(&[1u8; 32]),
+            Err(ContainerError::Authentication { group: 0 })
+        );
+    }
+
+    #[test]
+    fn unencrypted_container_has_no_seals() {
+        let bytes = sample_bytes();
+        let c = Container::parse(&bytes).unwrap();
+        assert!(!c.encrypted());
+        let section = c.get("a.txt").unwrap();
+        assert!(section.seal.is_empty());
+        assert_eq!(section.plaintext(&KEY).unwrap(), b"payload");
+    }
+
+    #[test]
+    fn plaintext_section_needs_a_key_in_an_encrypted_container() {
+        let mut b = ContainerBuilder::new();
+        b.set_encrypted(true)
+            .add("a.txt", MediaKind::Text, codec::UTF8, "x");
+        assert_eq!(b.build().unwrap_err(), ContainerError::MissingKey);
+    }
+
+    #[test]
+    fn sealed_sections_are_copied_without_the_key() {
+        let mut b = ContainerBuilder::new();
+        b.set_key(KEY)
+            .add("a.txt", MediaKind::Text, codec::UTF8, "secret text");
+        let original = b.build().unwrap();
+        let source = Container::parse(&original).unwrap();
+        let s = source.get("a.txt").unwrap();
+
+        let mut copy = ContainerBuilder::new();
+        copy.add_sealed("a.txt", s.kind, s.codec, s.data.to_vec(), s.seal.to_vec());
+        let bytes = copy.build().unwrap();
+        let c = Container::parse(&bytes).unwrap();
+        assert_eq!(
+            c.get("a.txt").unwrap().plaintext(&KEY).unwrap(),
+            b"secret text"
+        );
+    }
+
+    #[test]
+    fn seal_digest_tampering_is_rejected_at_open() {
+        let mut b = ContainerBuilder::new();
+        b.set_key(KEY)
+            .add("a.txt", MediaKind::Text, codec::UTF8, "secret");
+        let bytes = b.build().unwrap();
+        // Directory without erasure coding: payload 0, outboard 1, seal 2.
+        let mut bad = bytes.clone();
+        bad[dir_offset(&bytes, 2)] ^= 1;
+        assert!(matches!(
+            Container::open(&bad),
+            Err(ContainerError::InvalidSection {
+                reason: "seal digest does not match",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn rejects_unsupported_hash_algorithm() {
+        let mut bad = sample_bytes();
+        bad[8] = 1;
+        refresh_header_crc(&mut bad);
+        assert_eq!(
+            Container::parse(&bad).unwrap_err(),
+            ContainerError::Unsupported("hash algorithm")
+        );
+    }
+
+    #[test]
+    fn open_skips_payload_hashes_but_verify_does_not() {
+        let bytes = sample_bytes();
+        let mut bad = bytes.clone();
+        bad[dir_offset(&bytes, 0)] ^= 0xFF;
+        let container = Container::open(&bad).unwrap();
+        assert!(!container.sections()[0].is_intact());
+        assert_eq!(
+            container.verify().unwrap_err(),
+            ContainerError::PayloadHash { index: 0 }
+        );
+    }
+
+    #[test]
     fn truncation_and_corruption_never_panic() {
         let mut b = ContainerBuilder::new();
-        b.set_erasure(true).set_group_log2(10);
+        b.set_erasure(true).set_group_log2(10).set_key(KEY);
         b.add("a.txt", MediaKind::Text, codec::UTF8, vec![b'x'; 1500]);
         let v = b.add_vector(vector(0, 0));
         let n = b.add_node(node(1, v));
@@ -1398,29 +1709,5 @@ mod tests {
         for len in 0..HEADER_LEN {
             assert!(Container::parse(&bytes[..len]).is_err(), "prefix {len}");
         }
-    }
-
-    #[test]
-    fn open_skips_payload_hashes_but_verify_does_not() {
-        let bytes = sample_bytes();
-        let mut bad = bytes.clone();
-        bad[dir_offset(&bytes, 0)] ^= 0xFF;
-        let container = Container::open(&bad).unwrap();
-        assert!(!container.sections()[0].is_intact());
-        assert_eq!(
-            container.verify().unwrap_err(),
-            ContainerError::PayloadHash { index: 0 }
-        );
-    }
-
-    #[test]
-    fn rejects_unsupported_hash_algorithm() {
-        let mut bad = sample_bytes();
-        bad[8] = 1;
-        refresh_header_crc(&mut bad);
-        assert_eq!(
-            Container::parse(&bad).unwrap_err(),
-            ContainerError::Unsupported("hash algorithm")
-        );
     }
 }

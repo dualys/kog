@@ -1,18 +1,38 @@
 use clap::{Arg, ArgAction, Command, value_parser};
 use kog::container::{Container, ContainerBuilder, detect_from_extension};
+use kog::crypto::{self, Key};
 use kog::merge;
 use kog::repair;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+fn read_optional_key(path: Option<&PathBuf>) -> Result<Option<Key>, String> {
+    path.map(|p| read_key(p)).transpose()
+}
+
+fn read_key(path: &Path) -> Result<Key, String> {
+    let bytes = fs::read(path).map_err(|e| format!("Cannot read key {}: {e}", path.display()))?;
+    <Key>::try_from(bytes.as_slice()).map_err(|_| {
+        format!(
+            "Key file {} must hold exactly {} bytes",
+            path.display(),
+            crypto::KEY_LEN
+        )
+    })
+}
 
 fn run_bundle(
     files: &[PathBuf],
     output: &Path,
     erasure: bool,
     group_log2: u8,
+    key: Option<Key>,
 ) -> Result<(), String> {
     let mut builder = ContainerBuilder::new();
     builder.set_group_log2(group_log2).set_erasure(erasure);
+    if let Some(key) = key {
+        builder.set_key(key);
+    }
     for path in files {
         let data = fs::read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
         let name = path
@@ -46,6 +66,14 @@ fn run_list(file: &Path) -> Result<(), String> {
     println!(
         "Integrity     : BLAKE3 tree, {} KiB groups",
         container.group_size() / 1024
+    );
+    println!(
+        "Encryption    : {}",
+        if container.encrypted() {
+            "XChaCha20-Poly1305 per group"
+        } else {
+            "none"
+        }
     );
     for s in container.sections() {
         println!(
@@ -120,7 +148,7 @@ fn hex_prefix(bytes: &[u8], n: usize) -> String {
     bytes.iter().take(n).map(|b| format!("{b:02x}")).collect()
 }
 
-fn run_extract(file: &Path, output: &Path) -> Result<(), String> {
+fn run_extract(file: &Path, output: &Path, key: Option<Key>) -> Result<(), String> {
     let bytes = fs::read(file).map_err(|e| format!("Cannot read {}: {e}", file.display()))?;
     let container = Container::parse(&bytes).map_err(|e| e.to_string())?;
     fs::create_dir_all(output).map_err(|e| format!("Cannot create {}: {e}", output.display()))?;
@@ -130,7 +158,13 @@ fn run_extract(file: &Path, output: &Path) -> Result<(), String> {
             .file_name()
             .ok_or_else(|| format!("Unsafe section name: {:?}", s.name))?;
         let dest = output.join(safe);
-        fs::write(&dest, s.data).map_err(|e| format!("Cannot write {}: {e}", dest.display()))?;
+        let plain = if s.is_encrypted() {
+            let key = key.ok_or("the container is encrypted; pass --key-file")?;
+            s.plaintext(&key).map_err(|e| e.to_string())?
+        } else {
+            s.data.to_vec()
+        };
+        fs::write(&dest, plain).map_err(|e| format!("Cannot write {}: {e}", dest.display()))?;
         println!("Extracted {}", dest.display());
     }
     Ok(())
@@ -169,6 +203,12 @@ fn main() {
                         .value_parser(value_parser!(u8).range(10..=24))
                         .default_value("14")
                         .help("Integrity group size as log2 of bytes (10 to 24; 14 = 16 KiB)"),
+                )
+                .arg(
+                    Arg::new("key-file")
+                        .long("key-file")
+                        .value_parser(value_parser!(PathBuf))
+                        .help("Encrypt every payload with the 32-byte key in this file"),
                 ),
         )
         .subcommand(
@@ -216,6 +256,12 @@ fn main() {
                         .long("output")
                         .required(true)
                         .help("Destination directory"),
+                )
+                .arg(
+                    Arg::new("key-file")
+                        .long("key-file")
+                        .value_parser(value_parser!(PathBuf))
+                        .help("32-byte key, required to extract an encrypted container"),
                 ),
         )
         .get_matches();
@@ -230,7 +276,8 @@ fn main() {
             let output = PathBuf::from(sub.get_one::<String>("output").expect("output required"));
             let erasure = sub.get_flag("erasure");
             let group_log2 = *sub.get_one::<u8>("group-log2").expect("default set");
-            run_bundle(&files, &output, erasure, group_log2)
+            read_optional_key(sub.get_one::<PathBuf>("key-file"))
+                .and_then(|key| run_bundle(&files, &output, erasure, group_log2, key))
         }
         Some(("list", sub)) => {
             let file = PathBuf::from(sub.get_one::<String>("file").expect("file required"));
@@ -254,7 +301,8 @@ fn main() {
         Some(("extract", sub)) => {
             let file = PathBuf::from(sub.get_one::<String>("file").expect("file required"));
             let output = PathBuf::from(sub.get_one::<String>("output").expect("output required"));
-            run_extract(&file, &output)
+            read_optional_key(sub.get_one::<PathBuf>("key-file"))
+                .and_then(|key| run_extract(&file, &output, key))
         }
         _ => unreachable!(),
     };

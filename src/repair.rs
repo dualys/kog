@@ -52,7 +52,8 @@ pub fn repair(buf: &[u8]) -> Result<(Vec<u8>, RepairReport), RepairError> {
     let mut builder = ContainerBuilder::new();
     builder
         .set_group_log2(container.group_log2())
-        .set_erasure(container.erasure());
+        .set_erasure(container.erasure())
+        .set_encrypted(container.encrypted());
 
     let mut report = RepairReport::default();
     let mut unrecoverable = Vec::new();
@@ -67,7 +68,19 @@ pub fn repair(buf: &[u8]) -> Result<(Vec<u8>, RepairReport), RepairError> {
             unrecoverable.push(section.name.to_string());
             section.data.to_vec()
         };
-        builder.add(section.name, section.kind, section.codec, data);
+        // Encrypted payloads are repaired as stored ciphertext, so the seals are kept as they are
+        // and no key is needed.
+        if container.encrypted() {
+            builder.add_sealed(
+                section.name,
+                section.kind,
+                section.codec,
+                data,
+                section.seal.to_vec(),
+            );
+        } else {
+            builder.add(section.name, section.kind, section.codec, data);
+        }
     }
     if !unrecoverable.is_empty() {
         return Err(RepairError::Unrecoverable(unrecoverable));
@@ -300,5 +313,27 @@ mod tests {
             repair(&bad).unwrap_err(),
             RepairError::Unrecoverable(vec!["blob.bin".to_string()])
         );
+    }
+
+    #[test]
+    fn repairs_an_encrypted_payload_without_the_key() {
+        let key = [3u8; 32];
+        let plain: Vec<u8> = (0..12288).map(|i| (i * 13 % 251) as u8).collect();
+        let mut b = ContainerBuilder::new();
+        b.set_group_log2(10).set_erasure(true).set_key(key).add(
+            "blob.bin",
+            MediaKind::Data,
+            codec::RAW,
+            plain.clone(),
+        );
+        let bytes = b.build().unwrap();
+
+        let mut bad = bytes.clone();
+        bad[payload_offset(&bytes) + 5 * 1024 + 7] ^= 0xFF;
+        let (out, report) = repair(&bad).unwrap();
+        assert_eq!(report.repaired, vec!["blob.bin".to_string()]);
+        let c = Container::parse(&out).unwrap();
+        assert!(c.encrypted());
+        assert_eq!(c.get("blob.bin").unwrap().plaintext(&key).unwrap(), plain);
     }
 }
