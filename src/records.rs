@@ -423,3 +423,68 @@ impl<'a> FormSlotView<'a> {
         self.0[31]
     }
 }
+
+impl NodeView<'_> {
+    /// Copies the node into an owned record.
+    pub fn to_record(&self) -> NodeRecord {
+        NodeRecord {
+            node_id: self.node_id(),
+            content_hash: *self.content_hash(),
+            parent_id: self.parent_id(),
+            kind: self.kind(),
+            side_flags: self.side_flags(),
+            projection_mask: self.projection_mask(),
+            crdt_flags: self.crdt_flags(),
+            recipe_idx: self.recipe_idx(),
+            vector_idx: self.vector_idx(),
+            layer_epoch: self.layer_epoch(),
+        }
+    }
+}
+
+impl VectorView<'_> {
+    /// Copies the vector into an owned record.
+    pub fn to_record(&self) -> VectorRecord {
+        VectorRecord {
+            components: self.components(),
+            edge_head: self.edge_head(),
+            edge_count: self.edge_count(),
+            norm_sq: self.norm_sq(),
+            confidence: self.confidence(),
+            activation: self.activation(),
+            decay: self.decay(),
+            score: self.score(),
+        }
+    }
+}
+
+impl EdgeView<'_> {
+    /// Copies the edge into an owned record.
+    pub fn to_record(&self) -> EdgeRecord {
+        EdgeRecord {
+            target_idx: self.target_idx(),
+            rel_type: self.rel_type(),
+            polarity: self.polarity(),
+            weight: self.weight(),
+            causal_epoch: self.causal_epoch(),
+            flags_or_delta: self.flags_or_delta(),
+        }
+    }
+}
+
+impl FormSlotView<'_> {
+    /// Copies the form slot into an owned record.
+    pub fn to_record(&self) -> FormSlotRecord {
+        FormSlotRecord {
+            current_value_offset: self.current_value_offset(),
+            slot_id: self.slot_id(),
+            target_node_idx: self.target_node_idx(),
+            validation_mask: self.validation_mask(),
+            label_dict_ref: self.label_dict_ref(),
+            schema_hash_prefix: self.schema_hash_prefix(),
+            min_chars: self.min_chars(),
+            field_type: self.field_type(),
+            crdt_rule: self.crdt_rule(),
+        }
+    }
+}

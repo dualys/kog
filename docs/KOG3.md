@@ -97,9 +97,10 @@ so the root equals `blake3::hash(payload)` and any BLAKE3 implementation can che
   right child of the node at index `p` is at `p + left / group`, and its left child at `p + 1`.
 - **Checking a group.** `verify_group` checks one group with the nodes on its path: `O(log n)`
   nodes and one group hashed. The rest of the payload is not needed.
-- **Parsing.** `Container::parse` recomputes every tree and compares it with the stored root and
-  outboard, so it reads every payload once. `ContainerBuilder::build` skips this recomputation,
-  because it produced the trees itself.
+- **Parsing.** `Container::open` checks the structure (header, offsets, directory, footer,
+  records, names) without hashing payloads. `Container::verify` then checks every payload
+  against its BLAKE3 tree and, with erasure coding, its parity. `Container::parse` does both.
+  `ContainerBuilder::build` only opens its output, because it produced the trees itself.
 
 ## Records
 
@@ -135,8 +136,10 @@ matrix multiplied by the inverse of its top 6 rows, so data shards are stored un
   `2 · ceil(len / 6)` bytes. The footer's parity index points to it **(decided)**.
 - `Container::parse` recomputes the parity and rejects a section that differs from it.
 - Reed-Solomon repairs lost shards. It does not authenticate data, so integrity stays with the
-  BLAKE3 tree. Repair is a library function (`erasure::reconstruct`). The container does not
-  repair files on read yet.
+  BLAKE3 tree. `erasure::reconstruct` is the library call. `repair` (in `src/repair.rs`) uses it
+  on damaged payloads: it tries erasing one shard, then two, and accepts a candidate only if its
+  BLAKE3 hash equals the stored root. Damage to three or more shards is reported, and no file is
+  written. `kog repair` exposes this.
 
 ## Change-log merge
 
@@ -203,9 +206,9 @@ These ideas follow from the current code. None of them changes the format yet.
 - **Nonces from the tree.** Derive a key per payload from its BLAKE3 root (`derive_key`), and use
   the group index as nonce. Group nonces then never repeat under one key, and each group's tag
   can bind to its position in the tree.
-- **Lazy parse for large files.** `parse` currently hashes every payload. Checking the header,
-  directory and footer eagerly and verifying groups when they are read would make opening a
-  large file cost roughly its index size.
+- **Lazy parse for large files.** Done in part: `Container::open` checks the index without
+  hashing payloads, and `verify` is a separate step. Verifying groups as they are read, from a
+  file instead of a buffer, is still open.
 - **Self-describing profiles.** Store the profile identifier as a section, so a file says what
   its kind and flag bits mean. This also answers the open point on profile identification.
 - **Dedupe by root.** Payload roots are content addresses. Files can share payloads, and sync can
@@ -214,9 +217,9 @@ These ideas follow from the current code. None of them changes the format yet.
   only the groups it needs, and keep the tree over compressed or uncompressed bytes as a choice.
 - **Page-aligned payloads.** Aligning payloads to 4096 bytes instead of 8 would let a mapped
   file hand payloads to SIMD code or DMA without copying.
-- **Tooling.** Add `bundle --erasure` and `--group-size`, a `verify` command, a `repair` command,
-  and a `merge` command for change logs. Add fuzzing of `parse`, and test the tree against the
-  official BLAKE3 test vectors.
+- **Tooling.** Done: `bundle --erasure` and `--group-log2`, `verify`, `repair`, and BLAKE3 test
+  vectors in `integrity.rs`. Still open: a `merge` command for change logs, and fuzzing of
+  `open`.
 - **Forward compatibility.** Reserve a "critical" bit for section types. Readers that do not know
   a critical section reject the file, and readers that do not know a non-critical one skip it.
 

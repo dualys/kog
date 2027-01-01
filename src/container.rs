@@ -222,6 +222,7 @@ pub struct Section<'a> {
     pub outboard: &'a [u8],
     /// Reed-Solomon parity shards of `data`. Empty when erasure coding is off.
     pub parity: &'a [u8],
+    parity_index: usize,
     group_log2: u8,
 }
 
@@ -229,6 +230,11 @@ impl Section<'_> {
     /// Size of one integrity group in bytes. The last group may be shorter.
     pub fn group_size(&self) -> usize {
         1 << self.group_log2
+    }
+
+    /// Whether the payload matches its BLAKE3 root and outboard.
+    pub fn is_intact(&self) -> bool {
+        integrity::verify(self.data, self.outboard, &self.root, self.group_log2)
     }
 
     /// Checks group `index` given its bytes. Only this group and the outboard are needed,
@@ -250,6 +256,7 @@ impl Section<'_> {
 pub struct Container<'a> {
     sections: Vec<Section<'a>>,
     group_log2: u8,
+    erasure: bool,
     nodes: &'a [u8],
     vectors: &'a [u8],
     edges: &'a [u8],
@@ -514,7 +521,7 @@ impl ContainerBuilder {
         out.extend_from_slice(&change_bytes);
         out.extend_from_slice(&footer);
 
-        Container::parse_checked(&out, false)?;
+        Container::open(&out)?;
         Ok(out)
     }
 }
@@ -610,15 +617,17 @@ fn section_slice<'a>(buf: &'a [u8], dir: &[DirEntry], id: u16) -> &'a [u8] {
 }
 
 impl<'a> Container<'a> {
-    /// Validates the whole file before exposing any view: header, offsets, alignment,
-    /// directory, footer index, BLAKE3 trees, and record references.
+    /// Validates the whole file: structure first, then every payload against its BLAKE3
+    /// tree and, with erasure coding, its parity.
     pub fn parse(buf: &'a [u8]) -> Result<Self, ContainerError> {
-        Self::parse_checked(buf, true)
+        let container = Self::open(buf)?;
+        container.verify()?;
+        Ok(container)
     }
 
-    /// Validates the structure of `buf`. With `verify_payloads` false the BLAKE3 trees are not
-    /// recomputed. `build` uses this, because it produced the trees itself.
-    fn parse_checked(buf: &'a [u8], verify_payloads: bool) -> Result<Self, ContainerError> {
+    /// Validates the structure of `buf`: header, offsets, alignment, directory, footer index,
+    /// records and names. Payloads are not hashed. Call `verify` before trusting their bytes.
+    pub fn open(buf: &'a [u8]) -> Result<Self, ContainerError> {
         if buf.len() < HEADER_LEN {
             return Err(ContainerError::TooSmall);
         }
@@ -847,17 +856,6 @@ impl<'a> Container<'a> {
                 Some(entry) => &buf[entry.offset..entry.offset + entry.len],
                 None => &buf[0..0],
             };
-            if verify_payloads {
-                if !integrity::verify(data, outboard, &root, group_log2) {
-                    return Err(ContainerError::PayloadHash { index: j });
-                }
-                if erasure && erasure::encode(data) != parity {
-                    return Err(ContainerError::InvalidSection {
-                        index: parity_idx,
-                        reason: "parity does not match payload",
-                    });
-                }
-            }
             sections.push(Section {
                 name,
                 kind,
@@ -866,6 +864,7 @@ impl<'a> Container<'a> {
                 data,
                 outboard,
                 parity,
+                parity_index: parity_idx,
                 group_log2,
             });
         }
@@ -944,12 +943,40 @@ impl<'a> Container<'a> {
         Ok(Self {
             sections,
             group_log2,
+            erasure,
             nodes,
             vectors,
             edges,
             changes,
             form_slots,
         })
+    }
+
+    /// Checks every payload against its BLAKE3 root and outboard and, with erasure coding,
+    /// against its parity. `open` does not do this.
+    pub fn verify(&self) -> Result<(), ContainerError> {
+        for (index, s) in self.sections.iter().enumerate() {
+            if !integrity::verify(s.data, s.outboard, &s.root, self.group_log2) {
+                return Err(ContainerError::PayloadHash { index });
+            }
+            if self.erasure && erasure::encode(s.data) != s.parity {
+                return Err(ContainerError::InvalidSection {
+                    index: s.parity_index,
+                    reason: "parity does not match payload",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether payloads carry Reed-Solomon parity.
+    pub fn erasure(&self) -> bool {
+        self.erasure
+    }
+
+    /// Integrity group size as log2 of bytes.
+    pub fn group_log2(&self) -> u8 {
+        self.group_log2
     }
 
     pub fn sections(&self) -> &[Section<'a>] {
@@ -1327,6 +1354,19 @@ mod tests {
         assert_eq!(
             Container::parse(&bad).unwrap_err(),
             ContainerError::InvalidIndex("footer parity index")
+        );
+    }
+
+    #[test]
+    fn open_skips_payload_hashes_but_verify_does_not() {
+        let bytes = sample_bytes();
+        let mut bad = bytes.clone();
+        bad[dir_offset(&bytes, 0)] ^= 0xFF;
+        let container = Container::open(&bad).unwrap();
+        assert!(!container.sections()[0].is_intact());
+        assert_eq!(
+            container.verify().unwrap_err(),
+            ContainerError::PayloadHash { index: 0 }
         );
     }
 

@@ -4,3 +4,4 @@ pub mod crdt;
 pub mod erasure;
 pub mod integrity;
 pub mod records;
+pub mod repair;

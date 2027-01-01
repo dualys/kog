@@ -1,10 +1,17 @@
-use clap::{Arg, Command};
+use clap::{Arg, ArgAction, Command, value_parser};
 use kog::container::{Container, ContainerBuilder, detect_from_extension};
+use kog::repair;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn run_bundle(files: &[PathBuf], output: &Path) -> Result<(), String> {
+fn run_bundle(
+    files: &[PathBuf],
+    output: &Path,
+    erasure: bool,
+    group_log2: u8,
+) -> Result<(), String> {
     let mut builder = ContainerBuilder::new();
+    builder.set_group_log2(group_log2).set_erasure(erasure);
     for path in files {
         let data = fs::read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
         let name = path
@@ -18,10 +25,12 @@ fn run_bundle(files: &[PathBuf], output: &Path) -> Result<(), String> {
     let blob = builder.build().map_err(|e| e.to_string())?;
     fs::write(output, &blob).map_err(|e| format!("Cannot write {}: {e}", output.display()))?;
     println!(
-        "Bundled {} files -> {} ({} bytes, KOG3)",
+        "Bundled {} files -> {} ({} bytes, KOG3, erasure {}, {} KiB groups)",
         files.len(),
         output.display(),
-        blob.len()
+        blob.len(),
+        if erasure { "6+2" } else { "off" },
+        (1usize << group_log2) / 1024
     );
     Ok(())
 }
@@ -58,6 +67,39 @@ fn run_list(file: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Checks the structure first, then every payload. Reports the first failure.
+fn run_verify(file: &Path) -> Result<(), String> {
+    let bytes = fs::read(file).map_err(|e| format!("Cannot read {}: {e}", file.display()))?;
+    let container = Container::open(&bytes).map_err(|e| e.to_string())?;
+    container.verify().map_err(|e| e.to_string())?;
+    println!(
+        "OK: {} sections verified (BLAKE3 trees{})",
+        container.sections().len(),
+        if container.erasure() {
+            " and parity"
+        } else {
+            ""
+        }
+    );
+    Ok(())
+}
+
+fn run_repair(file: &Path, output: &Path) -> Result<(), String> {
+    let bytes = fs::read(file).map_err(|e| format!("Cannot read {}: {e}", file.display()))?;
+    let (blob, report) = repair::repair(&bytes).map_err(|e| e.to_string())?;
+    fs::write(output, &blob).map_err(|e| format!("Cannot write {}: {e}", output.display()))?;
+    println!(
+        "Repaired {} payload(s), {} already intact -> {}",
+        report.repaired.len(),
+        report.intact,
+        output.display()
+    );
+    for name in &report.repaired {
+        println!("  repaired {name}");
+    }
+    Ok(())
+}
+
 fn hex_prefix(bytes: &[u8], n: usize) -> String {
     bytes.iter().take(n).map(|b| format!("{b:02x}")).collect()
 }
@@ -81,7 +123,7 @@ fn run_extract(file: &Path, output: &Path) -> Result<(), String> {
 fn main() {
     let matches = Command::new("kog")
         .version(env!("CARGO_PKG_VERSION"))
-        .about("KOG3 section container: bundle, list and extract typed, checksummed media")
+        .about("KOG3 section container: bundle, list, verify, repair and extract")
         .subcommand_required(true)
         .subcommand(
             Command::new("bundle")
@@ -98,25 +140,47 @@ fn main() {
                         .long("output")
                         .required(true)
                         .help("Output .kog file path"),
+                )
+                .arg(
+                    Arg::new("erasure")
+                        .long("erasure")
+                        .action(ArgAction::SetTrue)
+                        .help("Add Reed-Solomon 6+2 parity, so damage in up to two shards can be repaired"),
+                )
+                .arg(
+                    Arg::new("group-log2")
+                        .long("group-log2")
+                        .value_parser(value_parser!(u8).range(10..=24))
+                        .default_value("14")
+                        .help("Integrity group size as log2 of bytes (10 to 24; 14 = 16 KiB)"),
                 ),
         )
         .subcommand(
             Command::new("list")
-                .about("List the sections of a KOG3 container (validates bounds and checksums)")
+                .about("List the sections of a KOG3 container (validates everything)")
+                .arg(Arg::new("file").required(true).help("Path to the KOG3 .kog file")),
+        )
+        .subcommand(
+            Command::new("verify")
+                .about("Check the structure, then every payload against its BLAKE3 tree and parity")
+                .arg(Arg::new("file").required(true).help("Path to the KOG3 .kog file")),
+        )
+        .subcommand(
+            Command::new("repair")
+                .about("Write a copy with damaged payloads repaired from their parity")
+                .arg(Arg::new("file").required(true).help("Path to the damaged .kog file"))
                 .arg(
-                    Arg::new("file")
+                    Arg::new("output")
+                        .short('o')
+                        .long("output")
                         .required(true)
-                        .help("Path to the KOG3 .kog file"),
+                        .help("Output .kog file path"),
                 ),
         )
         .subcommand(
             Command::new("extract")
                 .about("Extract the sections of a KOG3 container into a directory")
-                .arg(
-                    Arg::new("file")
-                        .required(true)
-                        .help("Path to the KOG3 .kog file"),
-                )
+                .arg(Arg::new("file").required(true).help("Path to the KOG3 .kog file"))
                 .arg(
                     Arg::new("output")
                         .short('o')
@@ -127,7 +191,7 @@ fn main() {
         )
         .get_matches();
 
-    match matches.subcommand() {
+    let result = match matches.subcommand() {
         Some(("bundle", sub)) => {
             let files: Vec<PathBuf> = sub
                 .get_many::<String>("files")
@@ -135,26 +199,32 @@ fn main() {
                 .map(PathBuf::from)
                 .collect();
             let output = PathBuf::from(sub.get_one::<String>("output").expect("output required"));
-            if let Err(err) = run_bundle(&files, &output) {
-                eprintln!("Error bundling: {err}");
-                std::process::exit(1);
-            }
+            let erasure = sub.get_flag("erasure");
+            let group_log2 = *sub.get_one::<u8>("group-log2").expect("default set");
+            run_bundle(&files, &output, erasure, group_log2)
         }
         Some(("list", sub)) => {
             let file = PathBuf::from(sub.get_one::<String>("file").expect("file required"));
-            if let Err(err) = run_list(&file) {
-                eprintln!("Error listing {}: {err}", file.display());
-                std::process::exit(1);
-            }
+            run_list(&file)
+        }
+        Some(("verify", sub)) => {
+            let file = PathBuf::from(sub.get_one::<String>("file").expect("file required"));
+            run_verify(&file)
+        }
+        Some(("repair", sub)) => {
+            let file = PathBuf::from(sub.get_one::<String>("file").expect("file required"));
+            let output = PathBuf::from(sub.get_one::<String>("output").expect("output required"));
+            run_repair(&file, &output)
         }
         Some(("extract", sub)) => {
             let file = PathBuf::from(sub.get_one::<String>("file").expect("file required"));
             let output = PathBuf::from(sub.get_one::<String>("output").expect("output required"));
-            if let Err(err) = run_extract(&file, &output) {
-                eprintln!("Error extracting {}: {err}", file.display());
-                std::process::exit(1);
-            }
+            run_extract(&file, &output)
         }
         _ => unreachable!(),
+    };
+    if let Err(err) = result {
+        eprintln!("Error: {err}");
+        std::process::exit(1);
     }
 }
